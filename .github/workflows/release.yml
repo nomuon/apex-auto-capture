@@ -1,0 +1,21 @@
+# v で始まるタグを push すると、ビルドして Release に zip を置く。
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: ./build.ps1
+      - run: cargo test --release --manifest-path ui/Cargo.toml
+      - run: gh release create $env:GITHUB_REF_NAME dist/ApexClip.zip --verify-tag --title "ApexClip $env:GITHUB_REF_NAME" --notes-file .github/release-notes.md
+        env:
+          GH_TOKEN: ${{ github.token }}

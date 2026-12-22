@@ -1,0 +1,40 @@
+[package]
+name = "apexclip"
+version = "0.1.0"
+edition = "2021"
+default-run = "apexclip"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+
+[dependencies.windows]
+version = "0.62"
+features = [
+  "Foundation", "Foundation_Collections", "Globalization", "Graphics_Imaging", "Media_Ocr",
+  "Security_Cryptography", "Storage_Streams",
+  "Graphics_Capture", "Graphics_DirectX", "Graphics_DirectX_Direct3D11",
+  "Win32_Foundation", "Win32_Globalization", "Win32_System_WinRT", "Win32_System_WinRT_Graphics_Capture", "Win32_System_WinRT_Direct3D11",
+  "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_Ole", "Win32_System_Threading", "Win32_System_Pipes", "Win32_System_IO",
+  "Win32_System_LibraryLoader", "Win32_System_Performance", "Win32_System_SystemInformation", "Win32_Media_Audio_Endpoints", "Win32_System_Registry",
+  "Win32_Security", "Win32_Storage_FileSystem",
+  "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm",
+  "Win32_Media", "Win32_Media_Audio", "Win32_Media_MediaFoundation", "Win32_Media_KernelStreaming", "Win32_Media_Multimedia",
+  "Win32_Devices_Properties", "Win32_Devices_FunctionDiscovery", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_HiDpi",
+]
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[workspace]
+exclude = ["ui"]
+
+[build-dependencies]
+winresource = "0.1.34"
