@@ -12,8 +12,12 @@ const MARGIN: Ticks = 9 * TICKS;
 const GRACE: Ticks = TICKS / 2;
 /// 連続イベントで際限なく伸びるのを防ぐ
 const MAX_CLIP: Ticks = 600 * TICKS;
-/// 試合開始を検出した時点から、さらにこれだけ遡る
+/// 降下を検出した時点から、さらにこれだけ遡る。降下船を出るところから入るように
 const MATCH_LEAD: Ticks = 10 * TICKS;
+/// 降下に気付くのが遅れても、ここまでは遡れるようにする
+const MATCH_REACH: Ticks = 40 * TICKS;
+/// 順位とキル数は、全滅から少し遅れて決まる
+const END_DELAY: Ticks = 20 * TICKS;
 const MATCH_TAIL: Ticks = 5 * TICKS;
 /// これより空きが少なければ、上限前でも古いクリップから消す
 const MIN_FREE: u64 = 2_000_000_000;
@@ -75,8 +79,13 @@ impl Recorder {
         (last - first) as f32 / TICKS as f32
     }
     fn keep(&self) -> Ticks {
-        let on = self.cfg.events.values().filter(|e| e.enabled);
-        on.map(|e| e.pre_s as Ticks * TICKS).max().unwrap_or(0).max(MATCH_LEAD) + MARGIN
+        let on = self.cfg.events.iter().filter(|e| e.1.enabled);
+        let need = on.map(|(k, e)| match k {
+            _ if e.whole_match => MATCH_REACH.max(e.pre_s as Ticks * TICKS),
+            EventKind::Placement | EventKind::KillCount => e.pre_s as Ticks * TICKS + END_DELAY,
+            _ => e.pre_s as Ticks * TICKS,
+        });
+        need.max().unwrap_or(0).max(MATCH_LEAD) + MARGIN
     }
 
     /// 解像度の変更や一時的な中断。試合の録画は断片として残し、映像が戻れば続ける。
@@ -324,7 +333,13 @@ impl Recorder {
         out
     }
 
-    pub fn match_start(&mut self, t: Ticks) -> Saved {
+    /// 試合全体を残す録画が動いているか
+    pub fn in_game(&self) -> bool {
+        self.game.is_some()
+    }
+
+    /// auto = false なら自動保存は休みで、手動のためにだけ録る。
+    pub fn match_start(&mut self, t: Ticks, auto: bool) -> Saved {
         let mut out = vec![];
         // 前の試合の余韻を録っている途中なら、そこで区切る
         if let Some(j) = self.game.as_mut().and_then(|g| g.job.take()) {
@@ -332,15 +347,36 @@ impl Recorder {
         }
         self.close_match(&mut out);
         self.kills = 0;
-        if self.cfg.events.values().any(|e| e.enabled && e.whole_match) {
-            let full = self.cfg.rule(EventKind::FullMatch).enabled;
-            let events = if full { vec![EventKind::FullMatch] } else { vec![] };
-            match self.open(t - MATCH_LEAD, Ticks::MAX, events.clone()) {
-                Ok(j) => self.game = Some(Match { events, done: vec![], job: Some(j) }),
-                Err(e) => out.push(Err(e)),
-            }
-        }
+        self.match_join(t, auto, &mut out);
         out
+    }
+    /// 試合中に「試合全体」が選ばれた、または自動保存が再開された。そこから先を録る。
+    pub fn match_resume(&mut self, t: Ticks, auto: bool) -> Saved {
+        let mut out = vec![];
+        self.match_join(t, auto, &mut out);
+        out
+    }
+    fn match_join(&mut self, t: Ticks, auto: bool, out: &mut Saved) {
+        let on = |e: &EventKind| self.cfg.events.get(e).map_or(false, |r| r.enabled && r.whole_match);
+        if !self.cfg.events.keys().any(|k| on(k) && (auto || *k == EventKind::Manual)) {
+            return;
+        }
+        let full = auto && on(&EventKind::FullMatch);
+        if let Some(g) = &mut self.game {
+            // すべて残す設定に変わった。すでに録っている分も残る
+            if full && add(&mut g.events, EventKind::FullMatch) {
+                if let Some(j) = &mut g.job {
+                    j.meta.events = g.events.clone();
+                    let _ = library::write_meta(&j.part, &j.meta);
+                }
+            }
+            return;
+        }
+        let events = if full { vec![EventKind::FullMatch] } else { vec![] };
+        match self.open(t - MATCH_LEAD, Ticks::MAX, events.clone()) {
+            Ok(j) => self.game = Some(Match { events, done: vec![], job: Some(j) }),
+            Err(e) => out.push(Err(e)),
+        }
     }
     pub fn match_end(&mut self, t: Ticks) -> Saved {
         let mut out = vec![];
@@ -475,12 +511,12 @@ mod tests {
     fn whole_match_is_kept_only_when_wanted() {
         let mut r = setup("c", whole);
         feed(&mut r, 0, 50);
-        assert!(r.match_start(50 * TICKS).is_empty());
+        assert!(r.match_start(50 * TICKS, true).is_empty());
         feed(&mut r, 50, 200);
         r.match_end(200 * TICKS);
         assert!(feed(&mut r, 200, 210).is_empty());
         assert_eq!(std::fs::read_dir(&r.cfg.save_dir).unwrap().count(), 0);
-        assert!(r.match_start(210 * TICKS).is_empty());
+        assert!(r.match_start(210 * TICKS, true).is_empty());
         feed(&mut r, 210, 400);
         assert!(r.trigger(EventKind::Champion, 399 * TICKS).is_empty());
         r.match_end(400 * TICKS);
@@ -509,7 +545,7 @@ mod tests {
     fn whole_match_survives_format_change() {
         let mut r = setup("e", whole);
         feed(&mut r, 0, 50);
-        assert!(r.match_start(50 * TICKS).is_empty());
+        assert!(r.match_start(50 * TICKS, true).is_empty());
         feed(&mut r, 50, 200);
         assert!(r.reset(Some(fmt(128))).is_empty());
         feed(&mut r, 200, 300);
@@ -525,13 +561,85 @@ mod tests {
     fn back_to_back_matches_are_separate() {
         let mut r = setup("f", |c| c.events.get_mut(&EventKind::FullMatch).unwrap().enabled = true);
         feed(&mut r, 0, 100);
-        assert!(r.match_start(100 * TICKS).is_empty());
+        assert!(r.match_start(100 * TICKS, true).is_empty());
         feed(&mut r, 100, 200);
         r.match_end(200 * TICKS);
         feed(&mut r, 200, 202);
-        assert_eq!(ok(r.match_start(202 * TICKS)).len(), 1);
+        assert_eq!(ok(r.match_start(202 * TICKS, true)).len(), 1);
         feed(&mut r, 202, 300);
         assert_eq!(ok(r.finish()).len(), 1);
+        std::fs::remove_dir_all(&r.cfg.save_dir).unwrap();
+    }
+    #[test]
+    fn manual_can_keep_the_whole_match() {
+        let manual = |c: &mut Config| c.events.get_mut(&EventKind::Manual).unwrap().whole_match = true;
+        // 自動保存を止めていても、手動のために試合を録る
+        for auto in [true, false] {
+            let mut r = setup(if auto { "h1" } else { "h2" }, manual);
+            feed(&mut r, 0, 50);
+            assert!(r.match_start(50 * TICKS, auto).is_empty() && r.in_game());
+            feed(&mut r, 50, 100);
+            assert!(r.trigger(EventKind::Manual, 100 * TICKS).is_empty());
+            feed(&mut r, 100, 200);
+            r.match_end(200 * TICKS);
+            let out = feed(&mut r, 200, 210);
+            assert_eq!(out.len(), 1);
+            assert_eq!(library::read_meta(&out[0]).unwrap().events, [EventKind::Manual]);
+            assert!((secs(&out[0]) - 165.).abs() < 1.1, "{}", secs(&out[0]));
+            // 押さなかった試合は残さない
+            assert!(r.match_start(210 * TICKS, auto).is_empty());
+            feed(&mut r, 210, 300);
+            r.match_end(300 * TICKS);
+            assert!(feed(&mut r, 300, 310).is_empty());
+            std::fs::remove_dir_all(&r.cfg.save_dir).unwrap();
+        }
+        // 自動保存を止めている間は、ほかの「試合全体」は録らない
+        let mut r = setup("h3", whole);
+        feed(&mut r, 0, 50);
+        assert!(r.match_start(50 * TICKS, false).is_empty() && !r.in_game());
+        std::fs::remove_dir_all(&r.cfg.save_dir).unwrap();
+    }
+    #[test]
+    fn whole_match_chosen_during_a_match_starts_there() {
+        let mut r = setup("i", |_| {});
+        feed(&mut r, 0, 50);
+        assert!(r.match_start(50 * TICKS, true).is_empty() && !r.in_game());
+        feed(&mut r, 50, 100);
+        let mut c = r.cfg.clone();
+        c.events.get_mut(&EventKind::Manual).unwrap().whole_match = true;
+        r.set_config(c);
+        assert!(r.match_resume(100 * TICKS, true).is_empty() && r.in_game());
+        assert!(r.match_resume(101 * TICKS, true).is_empty()); // 2 度目は何もしない
+        r.trigger(EventKind::Manual, 100 * TICKS);
+        feed(&mut r, 100, 150);
+        r.match_end(150 * TICKS);
+        let out = feed(&mut r, 150, 160);
+        assert!((secs(&out[0]) - 65.).abs() < 1.1);
+        std::fs::remove_dir_all(&r.cfg.save_dir).unwrap();
+    }
+    #[test]
+    fn late_start_still_reaches_the_drop() {
+        // 降下から 25 秒遅れて試合とわかっても、降下の 10 秒前から残る
+        let mut r = setup("j", |c| {
+            c.events.values_mut().for_each(|e| e.enabled = false);
+            c.events.get_mut(&EventKind::FullMatch).unwrap().enabled = true;
+        });
+        feed(&mut r, 0, 100);
+        assert!(r.match_start(75 * TICKS, true).is_empty());
+        feed(&mut r, 100, 200);
+        r.match_end(200 * TICKS);
+        let out = feed(&mut r, 200, 210);
+        assert!((secs(&out[0]) - 140.).abs() < 1.1, "{}", secs(&out[0]));
+        std::fs::remove_dir_all(&r.cfg.save_dir).unwrap();
+    }
+    #[test]
+    fn placement_clip_reaches_back_to_the_wipe() {
+        let mut r = setup("k", |c| c.events.get_mut(&EventKind::Placement).unwrap().enabled = true);
+        feed(&mut r, 0, 200);
+        assert!(r.trigger(EventKind::Placement, 180 * TICKS).is_empty()); // 20 秒前の全滅。60 前 / 5 後
+        let out = feed(&mut r, 200, 202);
+        assert_eq!(out.len(), 1);
+        assert!((secs(&out[0]) - 65.).abs() < 1.1, "{}", secs(&out[0]));
         std::fs::remove_dir_all(&r.cfg.save_dir).unwrap();
     }
     #[test]
@@ -539,7 +647,7 @@ mod tests {
         let mut r = setup("g", whole);
         let d = r.cfg.save_dir.clone();
         feed(&mut r, 0, 100);
-        r.match_start(100 * TICKS);
+        r.match_start(100 * TICKS, true);
         feed(&mut r, 100, 150);
         r.trigger(EventKind::Champion, 150 * TICKS);
         drop(r); // finish せずに落ちた

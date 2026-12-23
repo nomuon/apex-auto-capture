@@ -1,0 +1,246 @@
+# 一時的な試験場。日本語 OCR の導入に 15 分かかるので、1 台を使い回して繰り返し試す。マージ前に消す。
+name: lab
+on:
+  push:
+    branches: [claude/improve-event-detection-6jwi4c]
+    paths: [.github/workflows/lab.yml]
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: pwsh
+jobs:
+  lab:
+    runs-on: windows-latest
+    timeout-minutes: 240
+    strategy:
+      matrix:
+        n: [1, 2]
+    env:
+      REQUIRE_OCR: 1
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Install Japanese OCR while compiling
+        run: |
+          $j = Start-Job { Add-WindowsCapability -Online -Name 'Language.OCR~~~ja-JP~0.0.1.0' }
+          cargo test --release --no-run
+          Wait-Job $j | Out-Null
+          Receive-Job $j
+          Set-Content last.txt none
+      - name: wait 1
+        run: ./tests/lab.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: out-${{ matrix.n }}-01
+          path: out/
+          retention-days: 1
+          if-no-files-found: ignore
+      - name: wait 2
+        run: ./tests/lab.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: out-${{ matrix.n }}-02
+          path: out/
+          retention-days: 1
+          if-no-files-found: ignore
+      - name: wait 3
+        run: ./tests/lab.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: out-${{ matrix.n }}-03
+          path: out/
+          retention-days: 1
+          if-no-files-found: ignore
+      - name: wait 4
+        run: ./tests/lab.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: out-${{ matrix.n }}-04
+          path: out/
+          retention-days: 1
+          if-no-files-found: ignore
+      - name: wait 5
+        run: ./tests/lab.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: out-${{ matrix.n }}-05
+          path: out/
+          retention-days: 1
+          if-no-files-found: ignore
+      - name: wait 6
+        run: ./tests/lab.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: out-${{ matrix.n }}-06
+          path: out/
+          retention-days: 1
+          if-no-files-found: ignore
+      - name: wait 7
+        run: ./tests/lab.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: out-${{ matrix.n }}-07
+          path: out/
+          retention-days: 1
+          if-no-files-found: ignore
+      - name: wait 8
+        run: ./tests/lab.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: out-${{ matrix.n }}-08
+          path: out/
+          retention-days: 1
+          if-no-files-found: ignore
+      - name: wait 9
+        run: ./tests/lab.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: out-${{ matrix.n }}-09
+          path: out/
+          retention-days: 1
+          if-no-files-found: ignore
+      - name: wait 10
+        run: ./tests/lab.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: out-${{ matrix.n }}-10
+          path: out/
+          retention-days: 1
+          if-no-files-found: ignore
+      - name: wait 11
+        run: ./tests/lab.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: out-${{ matrix.n }}-11
+          path: out/
+          retention-days: 1
+          if-no-files-found: ignore
+      - name: wait 12
+        run: ./tests/lab.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: out-${{ matrix.n }}-12
+          path: out/
+          retention-days: 1
+          if-no-files-found: ignore
+      - name: wait 13
+        run: ./tests/lab.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: out-${{ matrix.n }}-13
+          path: out/
+          retention-days: 1
+          if-no-files-found: ignore
+      - name: wait 14
+        run: ./tests/lab.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: out-${{ matrix.n }}-14
+          path: out/
+          retention-days: 1
+          if-no-files-found: ignore
+      - name: wait 15
+        run: ./tests/lab.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: out-${{ matrix.n }}-15
+          path: out/
+          retention-days: 1
+          if-no-files-found: ignore
+      - name: wait 16
+        run: ./tests/lab.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: out-${{ matrix.n }}-16
+          path: out/
+          retention-days: 1
+          if-no-files-found: ignore
+      - name: wait 17
+        run: ./tests/lab.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: out-${{ matrix.n }}-17
+          path: out/
+          retention-days: 1
+          if-no-files-found: ignore
+      - name: wait 18
+        run: ./tests/lab.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: out-${{ matrix.n }}-18
+          path: out/
+          retention-days: 1
+          if-no-files-found: ignore
+      - name: wait 19
+        run: ./tests/lab.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: out-${{ matrix.n }}-19
+          path: out/
+          retention-days: 1
+          if-no-files-found: ignore
+      - name: wait 20
+        run: ./tests/lab.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: out-${{ matrix.n }}-20
+          path: out/
+          retention-days: 1
+          if-no-files-found: ignore
+      - name: wait 21
+        run: ./tests/lab.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: out-${{ matrix.n }}-21
+          path: out/
+          retention-days: 1
+          if-no-files-found: ignore
+      - name: wait 22
+        run: ./tests/lab.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: out-${{ matrix.n }}-22
+          path: out/
+          retention-days: 1
+          if-no-files-found: ignore
+      - name: wait 23
+        run: ./tests/lab.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: out-${{ matrix.n }}-23
+          path: out/
+          retention-days: 1
+          if-no-files-found: ignore
+      - name: wait 24
+        run: ./tests/lab.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: out-${{ matrix.n }}-24
+          path: out/
+          retention-days: 1
+          if-no-files-found: ignore

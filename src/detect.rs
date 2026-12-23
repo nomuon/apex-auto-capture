@@ -69,7 +69,8 @@ const COUNT: Roi = roi(counter::REGION.0, counter::REGION.1, counter::REGION.2, 
 const FEED: Roi = roi(1200., 190., 630., 260., 2, TOP_RIGHT);
 const MID: Roi = roi(380., 380., 1160., 260., 1, CENTER);
 const LOW: Roi = roi(700., 880., 520., 160., 1, BOTTOM_MID);
-const HEAD: Roi = roi(0., 0., 1920., 195., 1, TOP_MID);
+/// 結果画面の見出し。順位の帯は 2023 年が y = 157、シーズン 31 が y = 192
+const HEAD: Roi = roi(0., 0., 1920., 238., 1, TOP_MID);
 const NAMES: Roi = roi(100., 270., 1720., 70., 2, TOP_MID);
 const CARD: Roi = roi(100., 375., 1720., 75., 2, TOP_MID);
 
@@ -271,6 +272,12 @@ pub struct Detector {
     squad_try: (u32, u32),
     top_seen: f64,
     top_hits: u32,
+    /// 今の試合の残り部隊数を最初に読めた時刻
+    first_top: f64,
+    /// 降下船に乗っている表示を最後に見た時刻、降下中の表示を最初に見た時刻
+    aboard: f64,
+    dive: f64,
+    dive_hits: u32,
     kills: u32,
     tally: Tally,
     knock: Latch,
@@ -291,7 +298,12 @@ pub struct Detector {
     names: Vec<(String, u32)>,
     respawn_hits: u32,
     result: Option<ResultScreen>,
+    /// 倒されたあとの画面 (戦闘データなど) を最後に見た時刻
+    recap: f64,
     pending: Vec<Timed>,
+    /// 通知らしいのに文面が合わなかった行。ゲームの更新で文面が変わったときの手がかり
+    pub unknown: Vec<String>,
+    odd: Vec<String>,
     /// 診断ログ (領域名, 文字)
     pub trace: Option<Box<dyn FnMut(&str, &str) + Send>>,
 }
@@ -299,6 +311,8 @@ pub struct Detector {
 struct ResultScreen {
     since: f64,
     kills: Vec<u32>,
+    /// 画面に書かれた順位
+    rank: Option<u32>,
 }
 
 impl Detector {
@@ -315,6 +329,10 @@ impl Detector {
             squad_try: (0, 0),
             top_seen: -1e9,
             top_hits: 0,
+            first_top: -1e9,
+            aboard: -1e9,
+            dive: -1e9,
+            dive_hits: 0,
             kills: 0,
             tally: Tally::default(),
             knock: Latch::default(),
@@ -330,7 +348,10 @@ impl Detector {
             names: vec![],
             respawn_hits: 0,
             result: None,
+            recap: -1e9,
             pending: vec![],
+            unknown: vec![],
+            odd: vec![],
             trace: None,
         })
     }
@@ -350,10 +371,20 @@ impl Detector {
         let (w, h) = s.size();
         self.read_at(s, tag, cover(r, w as f32, h as f32), r.k, false)
     }
+    /// 明るい背景に重なった白い文字を読む。
+    fn read_bright(&mut self, s: &mut dyn Screen, l: Layout, tag: &str, r: Roi) -> Result<Vec<Line>> {
+        let (w, h) = s.size();
+        let (mut img, dw, dh) = zoom(s, place(l, r, w as f32, h as f32), r.k)?;
+        img.iter_mut().for_each(|p| *p = (p.saturating_sub(170) as u32 * 3).min(255) as u8);
+        self.ocr(tag, &img, dw, dh, r.k, false)
+    }
     fn read_at(&mut self, s: &mut dyn Screen, tag: &str, at: (u32, u32, u32, u32), k: u32, latin: bool) -> Result<Vec<Line>> {
         let (img, dw, dh) = zoom(s, at, k)?;
+        self.ocr(tag, &img, dw, dh, k, latin)
+    }
+    fn ocr(&mut self, tag: &str, img: &[u8], dw: u32, dh: u32, k: u32, latin: bool) -> Result<Vec<Line>> {
         let o = if latin { self.en.as_ref().unwrap_or(&self.ja) } else { &self.ja };
-        let mut lines = o.read_gray(&img, dw, dh)?;
+        let mut lines = o.read_gray(img, dw, dh)?;
         for l in &mut lines {
             (l.x, l.y) = (l.x / k as f32, l.y / k as f32); // 1080p 換算
         }
@@ -394,11 +425,18 @@ impl Detector {
         let endgame = self.squads.map_or(false, |n| n <= 3);
         let mut top = false;
         if self.tick % 2 == 0 || missing || endgame {
-            let lines = self.read(s, l, "top", TOP, false)?;
-            if let Some(n) = squads(&lines) {
+            let mut found = squads(&self.read(s, l, "top", TOP, false)?);
+            if found.is_none() && (self.phase == Phase::Out || missing) {
+                // 降下中は明るい空に白い文字が重なる。明るい部分だけを引き伸ばしてもう一度読む
+                found = squads(&self.read_bright(s, l, "top+", TOP)?);
+            }
+            if let Some(n) = found {
                 top = true;
                 self.layout = Some(l);
                 self.top_seen = t;
+                if self.top_hits == 0 {
+                    self.first_top = t;
+                }
                 self.top_hits += 1;
                 if let Some(n) = n {
                     if self.count_squads(n) && self.phase != Phase::Out {
@@ -407,11 +445,9 @@ impl Detector {
                     }
                 }
                 if self.phase == Phase::Out && self.top_hits >= 2 {
-                    self.start(t);
+                    self.begin(t, ev);
                     self.squads = n;
                     self.squad_try = (0, 0);
-                    self.top_seen = t;
-                    ev.push((t, Event::MatchStart));
                 }
             } else {
                 self.top_hits = 0;
@@ -424,9 +460,17 @@ impl Detector {
             let lines = self.read(s, l, "note", NOTE, false)?;
             let hud = t - self.top_seen < 1.2;
             for (x, text) in centered(&lines) {
+                if self.phase == Phase::Out {
+                    self.boarding(t, &text, ev);
+                }
                 // 「与ダメージ: 〜」はノックの通知のすぐ下にだけ出る。HUD のない画面の成績表は除く
                 let damage = hud && self.phase == Phase::Alive && DAMAGE_X.contains(&x) && text.contains("ダメージ") && !text.contains('被');
-                let Some((n, name)) = notice(&text).or(damage.then_some((Notice::Knock, ""))) else { continue };
+                let Some((n, name)) = notice(&text).or(damage.then_some((Notice::Knock, ""))) else {
+                    if self.phase == Phase::Alive {
+                        self.note_odd(&text);
+                    }
+                    continue;
+                };
                 match n {
                     Notice::Knock if self.knock.hit(t, name, 1.6) => {
                         self.last_hit = t;
@@ -481,10 +525,53 @@ impl Detector {
             }
         }
 
-        if self.phase != Phase::Out && t - self.top_seen > 45. {
+        // 倒されたあとに HUD ごと消えたら全滅。生きているうちは、マップなどで隠れているだけかもしれない
+        let fell = self.phase == Phase::Dead || (self.phase == Phase::Alive && self.top_seen - self.down < 40.);
+        let over = if self.phase == Phase::Won || !fell { 45. } else { 15. };
+        if self.phase != Phase::Out && t - self.top_seen.max(self.recap) > over {
             self.finish(t, ev);
         }
         Ok(())
+    }
+
+    fn note_odd(&mut self, t: &str) {
+        let near = ["ノック", "ダウン", "撃破", "キル"].iter().any(|p| t.contains(p));
+        if near && !t.contains([':', '：']) && self.odd.len() < 20 && self.odd.iter().all(|o| similarity(o, t) < 0.6) {
+            self.odd.push(t.into());
+            self.unknown.push(t.into());
+        }
+    }
+
+    /// 降下船と降下中の表示。残り部隊数が読めるより早く、降下の始まりがわかる。
+    fn boarding(&mut self, t: f64, text: &str, ev: &mut Vec<Timed>) {
+        if text.contains([':', '：']) {
+            return;
+        }
+        if text.contains("ジャンプマス") || text.contains("ンプマスター") {
+            self.aboard = t;
+        } else if text.contains("同行中") || text.contains("同行をやめ") {
+            if t - self.dive > 60. {
+                self.dive = t;
+                self.dive_hits = 0;
+            }
+            self.dive_hits += 1;
+            if self.dive_hits == 2 {
+                self.begin(t, ev);
+            }
+        }
+    }
+
+    /// 試合の始まり。時刻は、見えた手がかりのうちいちばん早い降下の時点まで戻す。
+    fn begin(&mut self, t: f64, ev: &mut Vec<Timed>) {
+        let mut at = t;
+        for c in [self.first_top, self.dive, self.aboard] {
+            if t - c < 60. {
+                at = at.min(c);
+            }
+        }
+        self.start(t);
+        self.top_seen = t;
+        ev.push((at, Event::MatchStart));
     }
 
     /// 自分が生きている間の判定。
@@ -607,8 +694,11 @@ impl Detector {
     fn check_result(&mut self, t: f64, s: &mut dyn Screen, ev: &mut Vec<Timed>) -> Result<()> {
         let head = self.read_wide(s, "head", HEAD)?;
         let has = |p: &str| head.iter().any(|l| l.text.contains(p));
-        let result = has("全滅") || has("順位") || has("合計キル") || (has("チャンピオン") && (has("リザルト") || has("リサルト")));
+        // キルログにも「部隊全滅」と出るので、右寄りのものは除く
+        let wiped = head.iter().any(|l| l.text.contains("全滅") && l.x < 1300.);
+        let result = wiped || has("順位") || has("合計キル") || (has("チャンピオン") && (has("リザルト") || has("リサルト")));
         if result || has("戦闘デ") || has("戦闘テ") {
+            self.recap = t;
             if result && has("チャンピオン") && self.phase == Phase::Alive {
                 self.phase = Phase::Won;
                 ev.push((t, Event::Champion));
@@ -619,7 +709,11 @@ impl Detector {
             if !result {
                 return Ok(());
             }
-            let since = self.result.get_or_insert(ResultScreen { since: t, kills: vec![] }).since;
+            let rank = rank(&head);
+            let since = self.result.get_or_insert(ResultScreen { since: t, kills: vec![], rank: None }).since;
+            // 見出しより遅れて出るので、読めるまで何度か見る
+            let r = self.result.as_mut().unwrap();
+            r.rank = rank.or(r.rank);
             // メニュー類は 16:9 領域に収まるとは限らないので両方試す
             for l in [Layout::Anchored, Layout::Boxed] {
                 if let Some(k) = self.own_kills(s, l)? {
@@ -627,7 +721,8 @@ impl Detector {
                     break;
                 }
             }
-            if self.result.as_ref().unwrap().kills.len() >= 3 || t - since > 6. {
+            let r = self.result.as_ref().unwrap();
+            if (r.kills.len() >= 3 && r.rank.is_some()) || t - since > 9. {
                 self.finish(t, ev);
             }
             return Ok(());
@@ -686,6 +781,7 @@ impl Detector {
         // ロビーに戻らず次へ進んでも、前の試合の名前と数字を引きずらない
         self.tally = Tally::new(t, self.tally.works);
         self.names.clear();
+        self.odd.clear();
         self.rows = Default::default();
         self.owed = None;
         (self.last_kill, self.last_hit, self.down) = (-1e9, -1e9, -1e9);
@@ -705,8 +801,8 @@ impl Detector {
         let placement = if self.phase == Phase::Won {
             Some(1)
         } else {
-            // 全滅した時点の残り部隊数 = 自分たちの順位
-            r.as_ref().and(self.squads)
+            // 結果画面の順位。見えなければ最後に読めた残り部隊数で、これより下の順位にはならない
+            r.as_ref().and_then(|r| r.rank).or(self.squads)
         };
         let read = r.and_then(|r| {
             let mut k = r.kills;
@@ -718,7 +814,10 @@ impl Detector {
         self.phase = Phase::Out;
         self.squads = None;
         self.top_hits = 0;
-        ev.push((t, Event::MatchEnd { placement, kills }));
+        self.dive_hits = 0;
+        (self.aboard, self.dive, self.recap) = (-1e9, -1e9, -1e9);
+        // 全滅・勝利の瞬間は、HUD が消えたとき
+        ev.push((self.top_seen.min(t), Event::MatchEnd { placement, kills }));
     }
 }
 
@@ -896,6 +995,17 @@ fn squads(lines: &[Line]) -> Option<Option<u32>> {
     Some(n.filter(|&n| n > 0))
 }
 
+/// 結果画面の「部隊の順位 6位」。数字だけ別の行に切れることもある。
+fn rank(head: &[Line]) -> Option<u32> {
+    head.iter().map(|l| l.text.clone()).chain(join_rows(head).into_iter().map(|r| r.1)).find_map(|t| {
+        t.match_indices('位').find_map(|(i, _)| {
+            let d: String = t[..i].chars().rev().map_while(|c| digit(c).and_then(|d| char::from_digit(d, 10))).collect();
+            let n: u32 = d.chars().rev().collect::<String>().parse().ok()?;
+            (1..=30).contains(&n).then_some(n)
+        })
+    })
+}
+
 fn is_champion(t: &str) -> bool {
     let u: String = t.to_uppercase().chars().filter(|c| c.is_ascii_alphabetic()).collect();
     ["CHAMPION", "HAMPION", "CHAMPIO"].iter().any(|p| u.contains(p))
@@ -963,6 +1073,9 @@ mod tests {
         assert_eq!(squads(&l("2ロ部隊残存")), Some(None));
         assert_eq!(squads(&l("1521部隊残存")), Some(Some(21)));
         assert_eq!(squads(&l("59")), None);
+        assert_eq!(rank(&l("部隊の順位6位")), Some(6));
+        assert_eq!(rank(&l("部隊の順位12位部隊の合計キル4")), Some(12));
+        assert_eq!(rank(&l("部隊の順位")), None);
         assert_eq!(kda("5/3/5"), Some(5));
         assert_eq!(kda("12/0/9"), Some(12));
         assert_eq!(kda("K/A/K"), None);
