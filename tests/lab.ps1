@@ -1,5 +1,5 @@
 # 新しいコミットを待ち、tests/lab.txt の行 (cargo test の引数) を並べて実行する。
-$last = Get-Content last.txt
+$last = Get-Content last.txt -ErrorAction Ignore
 Remove-Item -Recurse -Force out -ErrorAction Ignore
 $end = (Get-Date).AddMinutes(25)
 while ((Get-Date) -lt $end) {

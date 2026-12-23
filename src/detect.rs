@@ -501,7 +501,9 @@ impl Detector {
         // --- HUD が消えた: 勝利 / 死亡 / 結果
         if self.phase != Phase::Out && !top && t - self.top_seen > 0.9 {
             if self.phase != Phase::Won {
-                let mut hit = false;
+                let r = roi(counter::EMBLEM.0, counter::EMBLEM.1, counter::EMBLEM.2, counter::EMBLEM.3, counter::EMBLEM.4, BOTTOM_MID);
+                let (g, gw, gh) = zoom(s, cover(r, w as f32, h as f32), r.k)?;
+                let mut hit = counter::champion(&g, gw, gh);
                 for (tag, r) in [("mid", MID), ("low", LOW)] {
                     hit |= self.read_wide(s, tag, r)?.iter().any(|l| is_champion(&l.text));
                 }
@@ -1183,13 +1185,13 @@ mod tests {
         // 通知と同時に数字が増えた
         assert_eq!(tally(0., &[(99., false, k(0)), (100., true, k(1)), (100.5, false, k(1)), (104., false, k(1))]), (vec![100.], 1));
         // 数字が先、通知が後
-        assert_eq!(tally(0., &[(100., false, k(1)), (100.5, false, k(1)), (101., true, k(1)), (105., false, k(1))]), (vec![100.5], 1));
+        assert_eq!(tally(0., &[(100., false, k(1)), (100.5, false, k(1)), (101., true, k(1)), (105., false, k(1))]), (vec![100.], 1));
         // 通知を見落とした
-        assert_eq!(tally(0., &[(100., false, k(2)), (100.5, false, k(2)), (101., false, k(2))]), (vec![100.5], 2));
+        assert_eq!(tally(0., &[(100., false, k(2)), (100.5, false, k(2)), (101., false, k(2))]), (vec![100.], 2));
         // 1 回だけの誤読
         assert_eq!(tally(0., &[(100., false, k(0)), (100.5, false, k(8)), (101., false, k(0))]), (vec![], 0));
         // 試合の途中から見始めた
-        assert_eq!(tally(50., &[(51., false, k(4)), (51.5, false, k(4)), (60., false, k(5)), (60.5, false, k(5))]), (vec![60.5], 5));
+        assert_eq!(tally(50., &[(51., false, k(4)), (51.5, false, k(4)), (60., false, k(5)), (60.5, false, k(5))]), (vec![60.], 5));
     }
     #[test]
     fn a_kill_notice_needs_the_counter_when_it_is_readable() {

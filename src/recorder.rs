@@ -597,7 +597,6 @@ mod tests {
         let mut r = setup("h3", whole);
         feed(&mut r, 0, 50);
         assert!(r.match_start(50 * TICKS, false).is_empty() && !r.in_game());
-        std::fs::remove_dir_all(&r.cfg.save_dir).unwrap();
     }
     #[test]
     fn whole_match_chosen_during_a_match_starts_there() {

@@ -166,8 +166,9 @@ pub fn draw(size: (u32, u32), seed: u32, s: &Show) -> Frame {
             h.plate(MID, [0., 405., 1920., 200.], 70., 0.8);
             h.text(MID, "champion", 960., 510., 0.5);
         } else {
-            h.plate(MID, [800., 950., 320., 64.], 50., 0.8);
-            h.text(MID, "emblem", 960., 982., 0.5);
+            h.plate((0.5, 1.), [800., 950., 320., 64.], 50., 0.8);
+            let (b, cw, ch) = counter::champion_sample();
+            h.stamp((0.5, 1.), &b, cw, ch, 960. - cw as f32, 982. - ch as f32, 2.);
         }
         return h.done();
     }
