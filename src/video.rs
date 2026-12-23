@@ -16,7 +16,7 @@ use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
 use windows::Win32::Foundation::{HMODULE, HWND, POINT, RECT};
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -58,14 +58,14 @@ struct Gpu {
 unsafe impl Send for Gpu {}
 unsafe impl Sync for Gpu {}
 
-fn gpu() -> Result<Gpu> {
+fn gpu(kind: D3D_DRIVER_TYPE, flags: D3D11_CREATE_DEVICE_FLAG) -> Result<Gpu> {
     let (mut dev, mut ctx) = (None, None);
     unsafe {
         D3D11CreateDevice(
             None,
-            D3D_DRIVER_TYPE_HARDWARE,
+            kind,
             HMODULE::default(),
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | flags,
             None,
             D3D11_SDK_VERSION,
             Some(&mut dev),
@@ -119,7 +119,7 @@ pub struct Capture {
 
 impl Capture {
     pub fn start(hwnd: isize, q: Quality, out: Sink) -> Result<Self> {
-        let gpu = gpu().context("D3D11")?;
+        let gpu = gpu(D3D_DRIVER_TYPE_HARDWARE, D3D11_CREATE_DEVICE_VIDEO_SUPPORT).context("D3D11")?;
         let stop = Arc::new(AtomicBool::new(false));
         let want = Arc::new(AtomicBool::new(false));
         let snap = Arc::new(Mutex::new(None));
@@ -146,7 +146,7 @@ impl Capture {
         s
     }
     pub fn screen(&self, s: Snapshot) -> GpuScreen {
-        GpuScreen { gpu: self.gpu.clone(), s, staging: None }
+        GpuScreen { gpu: self.gpu.clone(), s, gray: vec![] }
     }
 }
 impl Drop for Capture {
@@ -282,50 +282,55 @@ fn copy_region(g: &Gpu, src: &ID3D11Texture2D, b: &RECT, t: Ticks) -> Result<Sna
     Ok(Snapshot { tex, w, h, t })
 }
 
-/// 検出器が必要な小領域だけを CPU に読み戻す。
+/// 検出器に渡す 1 フレーム。GPU を待つのが 1 回で済むよう、最初に全体を白黒にして持つ。
 pub struct GpuScreen {
     gpu: Gpu,
     s: Snapshot,
-    staging: Option<(ID3D11Texture2D, u32, u32)>,
+    gray: Vec<u8>,
 }
-impl crate::detect::Screen for GpuScreen {
-    fn size(&self) -> (u32, u32) {
-        (self.s.w, self.s.h)
-    }
-    fn gray(&mut self, x: u32, y: u32, w: u32, h: u32) -> Result<Vec<u8>> {
-        if self.staging.as_ref().map_or(true, |s| s.1 < w || s.2 < h) {
-            let mut d = tex_desc(w, h, DXGI_FORMAT_B8G8R8A8_UNORM);
-            d.Usage = D3D11_USAGE_STAGING;
-            d.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-            self.staging = Some((texture(&self.gpu, &d)?, w, h));
-        }
-        let st = &self.staging.as_ref().unwrap().0;
-        let b = D3D11_BOX { left: x, top: y, front: 0, right: x + w, bottom: y + h, back: 1 };
+impl GpuScreen {
+    fn load(&self) -> Result<Vec<u8>> {
+        let (w, h) = (self.s.w, self.s.h);
+        let mut d = tex_desc(w, h, DXGI_FORMAT_B8G8R8A8_UNORM);
+        d.Usage = D3D11_USAGE_STAGING;
+        d.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        let st = texture(&self.gpu, &d)?;
         let ctx = &self.gpu.ctx;
         unsafe {
-            ctx.CopySubresourceRegion(st, 0, 0, 0, 0, &self.s.tex, 0, Some(&b));
+            ctx.CopyResource(&st, &self.s.tex);
             ctx.Flush();
             let mut m = D3D11_MAPPED_SUBRESOURCE::default();
             // 録画スレッドを待たせないよう、GPU の完了はロックを持たずに待つ
-            let mut tries = 0;
+            let until = std::time::Instant::now() + Duration::from_millis(1500);
             loop {
-                match ctx.Map(st, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32, Some(&mut m)) {
+                match ctx.Map(&st, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32, Some(&mut m)) {
                     Ok(()) => break,
-                    Err(e) if e.code() == DXGI_ERROR_WAS_STILL_DRAWING && tries < 250 => {
-                        tries += 1;
+                    Err(e) if e.code() == DXGI_ERROR_WAS_STILL_DRAWING && std::time::Instant::now() < until => {
                         std::thread::sleep(Duration::from_millis(1));
                     }
                     Err(e) => return Err(e.into()),
                 }
             }
             let mut v = Vec::with_capacity((w * h) as usize);
-            for r in 0..h {
-                let p = std::slice::from_raw_parts((m.pData as *const u8).add((r * m.RowPitch) as usize), w as usize * 4);
+            for r in 0..h as usize {
+                let p = std::slice::from_raw_parts((m.pData as *const u8).add(r * m.RowPitch as usize), w as usize * 4);
                 v.extend(p.chunks_exact(4).map(|c| ((c[0] as u32 * 29 + c[1] as u32 * 150 + c[2] as u32 * 77) >> 8) as u8));
             }
-            ctx.Unmap(st, 0);
+            ctx.Unmap(&st, 0);
             Ok(v)
         }
+    }
+}
+impl crate::detect::Screen for GpuScreen {
+    fn size(&self) -> (u32, u32) {
+        (self.s.w, self.s.h)
+    }
+    fn gray(&mut self, x: u32, y: u32, w: u32, h: u32) -> Result<Vec<u8>> {
+        if self.gray.is_empty() {
+            self.gray = self.load()?;
+        }
+        let n = self.s.w as usize;
+        Ok((y..y + h).flat_map(|r| &self.gray[r as usize * n + x as usize..][..w as usize]).copied().collect())
     }
 }
 
@@ -654,6 +659,26 @@ unsafe fn emit(m: &IMFTransform, s: &IMFSample, w: u32, h: u32, sent: &mut bool,
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn frame_reaches_the_detector_unchanged() {
+        use crate::detect::Screen;
+        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
+        // GPU のない環境でも動くソフトウェア描画で確かめる
+        let g = gpu(D3D_DRIVER_TYPE_WARP, Default::default()).unwrap();
+        let (w, h) = (1922u32, 1201u32); // 行の幅が揃わない大きさ
+        let px: Vec<u8> = (0..w * h).flat_map(|i| [(i % 251) as u8, (i / w % 253) as u8, 0, 255]).collect();
+        let init = D3D11_SUBRESOURCE_DATA { pSysMem: px.as_ptr() as _, SysMemPitch: w * 4, SysMemSlicePitch: 0 };
+        let mut t = None;
+        unsafe { g.dev.CreateTexture2D(&tex_desc(w, h, DXGI_FORMAT_B8G8R8A8_UNORM), Some(&init), Some(&mut t)).unwrap() };
+        let s = copy_region(&g, &t.unwrap(), &RECT { left: 1, top: 1, right: 1921, bottom: 1201 }, 0).unwrap();
+        let mut s = GpuScreen { gpu: g, s, gray: vec![] };
+        assert_eq!(s.size(), (1920, 1200));
+        let v = s.gray(700, 900, 30, 20).unwrap();
+        for (i, v) in v.iter().enumerate() {
+            let n = (901 + i as u32 / 30) * w + 701 + i as u32 % 30;
+            assert_eq!(*v as u32, (n % 251 * 29 + n / w % 253 * 150) >> 8);
+        }
+    }
     #[test]
     fn output_sizes() {
         assert_eq!(target(Quality::Standard, 1920, 1200), (1728, 1080, 16_000_000));

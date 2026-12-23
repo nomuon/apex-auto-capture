@@ -46,7 +46,7 @@ fn name(k: EventKind, n: u32) -> String {
         EventKind::Placement => tr(format!("{n}位以内"), format!("Top {n}")),
         EventKind::KillCount => tr(format!("{n}キル以上"), format!("{n}+ kills")),
         EventKind::Voice => tr("大きな声", "Loud voice").into(),
-        EventKind::Manual => tr("キーを押した", "Pressed the key").into(),
+        EventKind::Manual => tr("手動キャプチャ", "Manual capture").into(),
         EventKind::FullMatch => tr("すべての試合", "Every match").into(),
     }
 }
@@ -197,7 +197,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         let top = ui.max_rect().top() + 4.0;
         let cw = if two { (w - 20.0) / 2.0 } else { w };
         let mut a = Col { x: left, w: cw, y: top };
-        a.group(ui, tr("保存する場面", "Save when"), |c, ui| events(app, ui, c));
+        let key = app.cfg.hotkey_clip.clone();
+        a.group(ui, &tr(format!("手動キャプチャ ({key})"), format!("Manual capture ({key})")), |c, ui| manual(app, ui, c));
+        a.group(ui, tr("自動で保存する場面", "Save automatically when"), |c, ui| events(app, ui, c));
         let mut b = Col { x: if two { left + cw + 20.0 } else { left }, w: cw, y: if two { top } else { a.y } };
         b.group(ui, tr("保存先", "Storage"), |c, ui| storage(app, ui, c));
         b.group(ui, tr("キー", "Keys"), |c, ui| keys(app, ui, c));
@@ -206,9 +208,47 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     });
 }
 
+/// 「前後の秒数」か「試合全体」か。r は上端から使う。
+fn length(ui: &mut Ui, r: Rect, k: EventKind, e: &mut EventRule, label: &str) {
+    let id = format!("ev{k:?}");
+    let seg = Rect::from_min_size(r.min, vec2(248.0, 38.0));
+    let items = [(None, tr("前後の秒数", "Seconds"), ""), (None, tr("試合全体", "Whole match"), "")];
+    if let Some(i) = segmented(ui, seg, &format!("{id}mode"), &items, e.whole_match as usize) {
+        e.whole_match = i == 1;
+    }
+    if e.whole_match {
+        return;
+    }
+    let y = r.top() + 72.0;
+    let nw = 86.0;
+    let track = Rect::from_min_max(pos2(r.left() + nw + 16.0, y - 16.0), pos2(r.right() - nw - 16.0, y + 16.0));
+    range(ui, track, &id, &mut e.pre_s, &mut e.post_s, e.enabled, label);
+    let lo = (e.post_s == 0) as u32;
+    let q = Rect::from_center_size(pos2(r.left() + nw / 2.0, y), vec2(nw, 30.0));
+    number(ui, q, &mut e.pre_s, lo, MAX_PRE_S, tr("秒前", "s before"), tr("何秒前から", "Seconds before"));
+    let lo = (e.pre_s == 0) as u32;
+    let q = Rect::from_center_size(pos2(r.right() - nw / 2.0, y), vec2(nw, 30.0));
+    number(ui, q, &mut e.post_s, lo, MAX_POST_S, tr("秒後", "s after"), tr("何秒後まで", "Seconds after"));
+}
+
+/// いちばん使う設定なので、畳まずに見せる。
+fn manual(app: &mut App, ui: &mut Ui, c: &mut Col) {
+    let k = EventKind::Manual;
+    let mut e = app.cfg.rule(k);
+    let note = if e.whole_match {
+        tr("試合が終わると保存。試合中でなければ前後の秒数で保存", "Saved when the match ends. Outside a match, saves by seconds")
+    } else {
+        tr("キーを押した時点の前後を保存します", "Saves around the moment you press the key")
+    };
+    let r = c.take(if e.whole_match { 80.0 } else { 136.0 }).shrink2(vec2(16.0, 0.0));
+    text(ui, pos2(r.left(), r.bottom() - 16.0), Align2::LEFT_CENTER, elide(ui, note, 12.0, r.width()), 12.0, MUTED);
+    length(ui, Rect::from_min_max(r.min + vec2(0.0, 10.0), r.max), k, &mut e, &name(k, 0));
+    app.cfg.events.insert(k, e);
+}
+
 fn events(app: &mut App, ui: &mut Ui, c: &mut Col) {
     use EventKind as E;
-    for k in [E::Manual, E::Knock, E::Kill, E::Knocked, E::Killed, E::KillLeader, E::Champion, E::Placement, E::KillCount, E::Voice, E::FullMatch] {
+    for k in [E::Knock, E::Kill, E::Knocked, E::Killed, E::KillLeader, E::Champion, E::Placement, E::KillCount, E::Voice, E::FullMatch] {
         let id = format!("ev{k:?}");
         let mut e = app.cfg.rule(k);
         let limit = match k {
@@ -240,24 +280,7 @@ fn events(app: &mut App, ui: &mut Ui, c: &mut Col) {
         toggle(ui, Rect::from_center_size(pos2(c.x + c.w - 36.0, y), vec2(48.0, 38.0)), (&id, "on"), &mut e.enabled, &label);
         if open {
             let r = c.body(ui, if e.whole_match { 56.0 } else { 108.0 });
-            let y = r.top() + 16.0;
-            let seg = Rect::from_min_size(pos2(r.left(), y - 16.0), vec2(248.0, 38.0));
-            let items = [(None, tr("前後だけ", "Seconds"), ""), (None, tr("試合全体", "Whole match"), "")];
-            if let Some(i) = segmented(ui, seg, &format!("{id}mode"), &items, e.whole_match as usize) {
-                e.whole_match = i == 1;
-            }
-            if !e.whole_match {
-                let y = r.top() + 72.0;
-                let nw = 86.0;
-                let track = Rect::from_min_max(pos2(r.left() + nw + 16.0, y - 16.0), pos2(r.right() - nw - 16.0, y + 16.0));
-                range(ui, track, &id, &mut e.pre_s, &mut e.post_s, e.enabled, &label);
-                let lo = (e.post_s == 0) as u32;
-                let q = Rect::from_center_size(pos2(r.left() + nw / 2.0, y), vec2(nw, 30.0));
-                number(ui, q, &mut e.pre_s, lo, MAX_PRE_S, tr("秒前", "s before"), tr("何秒前から", "Seconds before"));
-                let lo = (e.pre_s == 0) as u32;
-                let q = Rect::from_center_size(pos2(r.right() - nw / 2.0, y), vec2(nw, 30.0));
-                number(ui, q, &mut e.post_s, lo, MAX_POST_S, tr("秒後", "s after"), tr("何秒後まで", "Seconds after"));
-            }
+            length(ui, r, k, &mut e, &label);
             if k == E::Voice {
                 voice(app, ui, c);
             }

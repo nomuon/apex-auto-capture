@@ -1,0 +1,43 @@
+# main 以外への push で、Windows 上のビルドと検査を行う。
+name: check
+on:
+  push:
+    branches-ignore: [main]
+permissions:
+  contents: read
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: pwsh
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: ./build.ps1
+      - run: cargo test --release --manifest-path ui/Cargo.toml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ApexClip
+          path: dist/ApexClip.zip
+          retention-days: 3
+  # 作り物のゲーム画面を本物の Windows OCR に通す。日本語 OCR の導入に 15 分ほどかかるので、ビルドと並べて行う。
+  ocr:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Install Japanese OCR while compiling
+        run: |
+          $j = Start-Job { Add-WindowsCapability -Online -Name 'Language.OCR~~~ja-JP~0.0.1.0' }
+          cargo test --release --no-run; if ($LASTEXITCODE) { exit 1 }
+          Wait-Job $j | Out-Null
+          Receive-Job $j
+      - name: Detector on synthetic screens
+        env:
+          REQUIRE_OCR: 1
+        run: cargo test --release --test screens -- --nocapture --test-threads 3

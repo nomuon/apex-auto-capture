@@ -72,6 +72,7 @@ fn main() {
             Notice::State(s, live) => post(WM_STATE, s as usize, live as isize),
             Notice::Saved => post(WM_CUE, 0, 0),
             Notice::Failed => post(WM_CUE, 1, 0),
+            Notice::Marked => post(WM_CUE, 2, 0),
         });
         APP.set(Some(App {
             tx: e.tx.clone(),
@@ -172,7 +173,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
             }
             tray(h, NIM_MODIFY);
         }
-        WM_CUE => cue(w.0 == 0),
+        WM_CUE => cue(w.0),
         WM_DESTROY => PostQuitMessage(0),
         WM_ENDSESSION if w.0 != 0 => {
             shutdown(); // 戻った時点でプロセスが終わりうる
@@ -331,11 +332,11 @@ unsafe fn hotkeys(h: HWND, on: bool) {
     APP.with_borrow(|a| a.as_ref().map(|a| a.status.lock().unwrap().hotkey_errors = bad));
 }
 
-/// 保存完了 = 高い 2 音、失敗 = 低い音。小さな音量で 0.15 秒。
-fn cue(ok: bool) {
-    static WAV: OnceLock<[Vec<u8>; 2]> = OnceLock::new();
+/// 0 = 保存完了 (高い 2 音)、1 = 失敗 (低い音)、2 = 受け付けた (同じ高さの 2 音)。小さな音量で 0.15 秒。
+fn cue(kind: usize) {
+    static WAV: OnceLock<[Vec<u8>; 3]> = OnceLock::new();
     let w = WAV.get_or_init(|| {
-        [[1320., 1760.], [330., 262.]].map(|tones| {
+        [[1320., 1760.], [330., 262.], [1320., 1320.]].map(|tones| {
             let n = 7200usize;
             let mut v = vec![];
             v.extend(b"RIFF");
@@ -359,7 +360,7 @@ fn cue(ok: bool) {
         })
     });
     unsafe {
-        let _ = PlaySoundW(PCWSTR(w[!ok as usize].as_ptr() as _), None, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+        let _ = PlaySoundW(PCWSTR(w[kind.min(2)].as_ptr() as _), None, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
     }
 }
 

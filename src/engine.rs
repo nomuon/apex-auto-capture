@@ -1,7 +1,7 @@
 //! 録画・検出・保存をつなぐ中枢。1 本のスレッドが Recorder を所有する。
 use crate::audio::{Audio, Options};
 use crate::config::{set_language, tr, Config, EventKind};
-use crate::detect::{Detector, Event};
+use crate::detect::{Detector, Event, Timed};
 use crate::ipc::{State, Status};
 use crate::log;
 use crate::mp4::{Packet, Ticks, TICKS};
@@ -19,7 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub enum Msg {
     Video(u32, Out),
     Audio(u32, Packet),
-    Detected(u32, Ticks, Vec<Event>, u32, bool),
+    Detected(u32, Vec<Timed>, u32, bool),
     /// 検出器の準備ができたか (できなければ理由)
     Detector(Option<String>),
     Clip,
@@ -33,6 +33,8 @@ pub enum Notice {
     /// 状態と、録画が動いているか
     State(State, bool),
     Saved,
+    /// 手動の「試合全体」を受け付けた。保存は試合が終わったとき
+    Marked,
     Failed,
 }
 
@@ -139,6 +141,10 @@ struct Core {
     detect: SyncSender<ToDetect>,
     voice: [Voice; 2],
     kills: u32,
+    /// この試合の順位・キル数のクリップを、優勝した時点で済ませたか
+    ended: [bool; 2],
+    /// 検出が追いつかず捨てたコマ数
+    skipped: u32,
     state: Option<(State, bool)>,
 }
 
@@ -169,6 +175,8 @@ impl Core {
             detect: dtx,
             voice: Default::default(),
             kills: 0,
+            ended: [false; 2],
+            skipped: 0,
             state: None,
         }
     }
@@ -206,10 +214,17 @@ impl Core {
         if let (0, Some(l)) = (n % 10, &self.live) {
             if let Some(s) = l.cap.snapshot() {
                 let f = ToDetect::Frame(self.gen, s.t, Box::new(l.cap.screen(s)));
-                if let Err(TrySendError::Disconnected(_)) = self.detect.try_send(f) {
-                    self.warn = tr("イベント検出を開始できません", "Could not start event detection").into();
+                match self.detect.try_send(f) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(_)) => self.skipped += 1,
+                    Err(TrySendError::Disconnected(_)) => {
+                        self.warn = tr("イベント検出を開始できません", "Could not start event detection").into();
+                    }
                 }
             }
+        }
+        if n % 1200 == 0 && self.skipped > 0 {
+            log(&format!("detector skipped {} frames", std::mem::take(&mut self.skipped)));
         }
         let r = self.rec.tick(crate::audio::now());
         self.saved(r);
@@ -318,22 +333,26 @@ impl Core {
                 let r = self.rec.push(p);
                 self.saved(r);
             }
-            Msg::Detected(g, t, ev, kills, in_match) if g == self.gen => {
+            Msg::Detected(g, ev, kills, in_match) if g == self.gen => {
                 self.in_match = in_match;
                 self.kills = kills;
-                for e in ev {
-                    self.event(e, t);
+                for (t, e) in ev {
+                    self.event(e, (t * TICKS as f64) as Ticks);
                 }
             }
             Msg::Detector(e) => self.detector_error = e,
             Msg::Clip => {
                 if self.live.is_some() {
                     self.fire(EventKind::Manual, crate::audio::now());
+                    if self.cfg.rule(EventKind::Manual).whole_match && self.rec.in_game() && self.cfg.sound_cue {
+                        (self.notify)(Notice::Marked);
+                    }
                 }
             }
             Msg::TogglePause => {
                 // 止めるのは自動保存だけ。手動保存はいつでも使える
                 self.paused = !self.paused;
+                self.join();
             }
             Msg::Reload => {
                 // 読めないときは今の設定のまま続ける
@@ -348,6 +367,7 @@ impl Core {
                 set_language(c.language);
                 self.cfg = c.clone();
                 self.rec.set_config(c);
+                self.join();
                 if audio && self.live.is_some() {
                     let a = self.start_audio();
                     self.live.as_mut().unwrap().audio = a;
@@ -360,31 +380,49 @@ impl Core {
         }
     }
 
+    /// 試合中に設定が変わったら、試合全体の録画をそこから始める。
+    fn join(&mut self) {
+        if self.in_match && self.live.is_some() {
+            let r = self.rec.match_resume(crate::audio::now(), !self.paused);
+            self.saved(r);
+        }
+    }
+    /// 順位とキル数。優勝と試合終了のどちらでも調べ、1 試合に 1 回だけ残す。
+    fn standing(&mut self, place: Option<u32>, kills: u32, t: Ticks) {
+        let hit = [
+            (EventKind::Placement, place.map_or(false, |p| p <= self.cfg.rule(EventKind::Placement).threshold)),
+            (EventKind::KillCount, kills >= self.cfg.rule(EventKind::KillCount).threshold),
+        ];
+        for (i, (k, hit)) in hit.into_iter().enumerate() {
+            if hit && !std::mem::replace(&mut self.ended[i], true) {
+                self.fire(k, t);
+            }
+        }
+    }
+
     fn event(&mut self, e: Event, t: Ticks) {
         log(&format!("event {e:?}"));
         self.rec.set_kills(self.kills);
         // 検出は平均して半周期ほど遅れる
         let t = t - TICKS / 4;
         match e {
-            Event::MatchStart if self.paused => {}
             Event::MatchStart => {
-                let r = self.rec.match_start(t);
+                self.ended = [false; 2];
+                let r = self.rec.match_start(t, !self.paused);
                 self.saved(r);
             }
             Event::Knock => self.fire(EventKind::Knock, t),
             Event::Kill => self.fire(EventKind::Kill, t),
             Event::Knocked => self.fire(EventKind::Knocked, t),
             Event::Killed => self.fire(EventKind::Killed, t),
-            Event::Champion => self.fire(EventKind::Champion, t),
+            Event::Champion => {
+                self.fire(EventKind::Champion, t);
+                self.standing(Some(1), self.kills, t);
+            }
             Event::KillLeader => self.fire(EventKind::KillLeader, t),
             Event::MatchEnd { placement, kills } => {
                 self.rec.set_kills(kills);
-                if placement.map_or(false, |p| p <= self.cfg.rule(EventKind::Placement).threshold) {
-                    self.fire(EventKind::Placement, t);
-                }
-                if kills >= self.cfg.rule(EventKind::KillCount).threshold {
-                    self.fire(EventKind::KillCount, t);
-                }
+                self.standing(placement, kills, t);
                 let r = self.rec.match_end(t);
                 self.saved(r);
             }
@@ -458,6 +496,7 @@ fn detect_loop(rx: Receiver<ToDetect>, tx: Sender<Msg>) {
     crate::com_init();
     background_thread();
     let mut det: Option<Detector> = None;
+    let (mut n, mut sum, mut max) = (0u32, 0u128, 0u128);
     while let Ok(m) = rx.recv() {
         match m {
             ToDetect::Reset => {
@@ -473,9 +512,20 @@ fn detect_loop(rx: Receiver<ToDetect>, tx: Sender<Msg>) {
             }
             ToDetect::Frame(g, t, mut s) => {
                 let Some(d) = &mut det else { continue };
-                match d.step(t as f64 / TICKS as f64, &mut *s) {
+                let at = Instant::now();
+                let r = d.step(t as f64 / TICKS as f64, &mut *s);
+                let ms = at.elapsed().as_millis();
+                (n, sum, max) = (n + 1, sum + ms, max.max(ms));
+                if n == 600 {
+                    log(&format!("detector: {} ms on average, {max} ms at most", sum / n as u128));
+                    (n, sum, max) = (0, 0, 0);
+                }
+                for s in d.unknown.drain(..) {
+                    log(&format!("unrecognised notice: {s}"));
+                }
+                match r {
                     Ok(ev) => {
-                        let _ = tx.send(Msg::Detected(g, t, ev, d.kills(), d.in_match()));
+                        let _ = tx.send(Msg::Detected(g, ev, d.kills(), d.in_match()));
                     }
                     Err(e) => log(&format!("detect: {e:#}")),
                 }

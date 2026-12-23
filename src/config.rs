@@ -211,6 +211,9 @@ impl Config {
             if *k == EventKind::FullMatch {
                 e.whole_match = true;
             }
+            if *k == EventKind::Manual {
+                e.enabled = true; // 押したのに保存されない、を起こさない
+            }
             if e.pre_s + e.post_s == 0 {
                 e.pre_s = 5;
             }
