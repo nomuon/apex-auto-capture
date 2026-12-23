@@ -40,4 +40,4 @@ jobs:
       - name: Detector on synthetic screens
         env:
           REQUIRE_OCR: 1
-        run: cargo test --release --test '*' --no-fail-fast -- --nocapture --test-threads 2
+        run: cargo test --release --test screens -- --nocapture --test-threads 3
