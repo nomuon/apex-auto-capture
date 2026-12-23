@@ -1,3 +1,6 @@
-stop GitHub Actions 1000000047
---test lab -- --nocapture
---test screens -- --nocapture --test-threads 3
+--test screens notices -- --nocapture
+--test screens placement -- --nocapture
+--test screens a_ -- --nocapture --test-threads 2
+--test screens assists -- --nocapture
+--test screens counters -- --nocapture
+--test screens teammate -- --nocapture

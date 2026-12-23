@@ -50,33 +50,33 @@ struct Roi {
     y: f32,
     w: f32,
     h: f32,
-    /// OCR 前の拡大率
-    k: u32,
+    /// 読む前の拡大率
+    k: f32,
     pin: Pin,
 }
-const fn roi(x: f32, y: f32, w: f32, h: f32, k: u32, pin: Pin) -> Roi {
+const fn roi(x: f32, y: f32, w: f32, h: f32, k: f32, pin: Pin) -> Roi {
     Roi { x, y, w, h, k, pin }
 }
 /// 通知の高さは字幕などの設定で変わるので、画面の下半分を通して読む。
 /// 字幕の行を見分けられるよう、字幕の左端 (約 470) から含める
-const NOTE: Roi = roi(440., 540., 1040., 540., 1, BOTTOM_MID);
+const NOTE: Roi = roi(440., 540., 1040., 540., 1.5, BOTTOM_MID);
 /// 通知は画面の中央揃え。これより左から始まる行は字幕
 const NOTE_LEFT: f32 = 620. - 440.;
 /// 「与ダメージ: 〜」の左端
 const DAMAGE_X: std::ops::Range<f32> = 850. - 440. ..940. - 440.;
-const SELF: Roi = roi(60., 905., 370., 62., 2, BOTTOM_LEFT);
-const SELF_NAME: Roi = roi(160., 955., 280., 44., 3, BOTTOM_LEFT);
+const SELF: Roi = roi(60., 905., 370., 62., 1.5, BOTTOM_LEFT);
+const SELF_NAME: Roi = roi(160., 955., 280., 44., 1.5, BOTTOM_LEFT);
 /// OCR で読むときの「n 部隊残存」
-const TOP: Roi = roi(1460., 32., 370., 98., 2, TOP_RIGHT);
-const SQUADS: Roi = roi(counter::SQUADS.0, counter::SQUADS.1, counter::SQUADS.2, counter::SQUADS.3, counter::SQUADS.4, TOP_RIGHT);
-const COUNT: Roi = roi(counter::REGION.0, counter::REGION.1, counter::REGION.2, counter::REGION.3, counter::REGION.4, TOP_RIGHT);
-const FEED: Roi = roi(1200., 190., 630., 260., 2, TOP_RIGHT);
-const MID: Roi = roi(380., 380., 1160., 260., 1, CENTER);
-const LOW: Roi = roi(700., 880., 520., 160., 1, BOTTOM_MID);
+const TOP: Roi = roi(1460., 32., 370., 98., 1.5, TOP_RIGHT);
+const SQUADS: Roi = roi(counter::SQUADS.0, counter::SQUADS.1, counter::SQUADS.2, counter::SQUADS.3, counter::SQUADS.4 as f32, TOP_RIGHT);
+const COUNT: Roi = roi(counter::REGION.0, counter::REGION.1, counter::REGION.2, counter::REGION.3, counter::REGION.4 as f32, TOP_RIGHT);
+const FEED: Roi = roi(1200., 190., 630., 260., 1.5, TOP_RIGHT);
+const MID: Roi = roi(380., 380., 1160., 260., 1., CENTER);
+const LOW: Roi = roi(700., 880., 520., 160., 1., BOTTOM_MID);
 /// 結果画面の見出し。順位の帯は 2023 年が y = 157、シーズン 31 が y = 192
-const HEAD: Roi = roi(0., 0., 1920., 238., 1, TOP_MID);
-const NAMES: Roi = roi(100., 270., 1720., 70., 2, TOP_MID);
-const CARD: Roi = roi(100., 375., 1720., 75., 2, TOP_MID);
+const HEAD: Roi = roi(0., 0., 1920., 238., 1., TOP_MID);
+const NAMES: Roi = roi(100., 270., 1720., 70., 1., TOP_MID);
+const CARD: Roi = roi(100., 375., 1720., 75., 1., TOP_MID);
 
 /// 16:9 以外で HUD がどう置かれるか。残り部隊数が読めた配置に固定する。
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -378,12 +378,13 @@ impl Detector {
         let (w, h) = s.size();
         self.read_at(s, tag, cover(r, w as f32, h as f32), r.k, false)
     }
-    fn read_at(&mut self, s: &mut dyn Screen, tag: &str, at: (u32, u32, u32, u32), k: u32, latin: bool) -> Result<Vec<Line>> {
-        let (img, dw, dh) = zoom(s, at, k)?;
+    fn read_at(&mut self, s: &mut dyn Screen, tag: &str, at: (u32, u32, u32, u32), k: f32, latin: bool) -> Result<Vec<Line>> {
+        let (mut img, dw, dh) = zoom(s, at, k)?;
+        lift(&mut img, dw as usize, dh as usize);
         let o = if latin { self.en.as_ref().unwrap_or(&self.ja) } else { &self.ja };
         let mut lines = o.read_gray(&img, dw, dh)?;
         for l in &mut lines {
-            (l.x, l.y) = (l.x / k as f32, l.y / k as f32); // 1080p 換算
+            (l.x, l.y) = (l.x / k, l.y / k); // 1080p 換算
         }
         if let Some(t) = &mut self.trace {
             t(tag, &lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join(" | "));
@@ -467,7 +468,7 @@ impl Detector {
             let hud = t - self.top_seen < 1.2;
             for (x, text) in centered(&lines) {
                 // 「与ダメージ: 〜」はノックの通知のすぐ下にだけ出る。HUD のない画面の成績表は除く
-                let damage = hud && DAMAGE_X.contains(&x) && text.contains("ダメージ") && !text.contains('被');
+                let damage = hud && DAMAGE_X.contains(&x) && text.contains("与タメ");
                 let Some((n, name)) = notice(&text).or(damage.then_some((Notice::Knock, ""))) else {
                     self.note_odd(&text);
                     continue;
@@ -501,7 +502,7 @@ impl Detector {
         // --- HUD が消えた: 勝利 / 死亡 / 結果
         if self.phase != Phase::Out && !top && t - self.top_seen > 0.9 {
             if self.phase != Phase::Won {
-                let r = roi(counter::EMBLEM.0, counter::EMBLEM.1, counter::EMBLEM.2, counter::EMBLEM.3, counter::EMBLEM.4, BOTTOM_MID);
+                let r = roi(counter::EMBLEM.0, counter::EMBLEM.1, counter::EMBLEM.2, counter::EMBLEM.3, counter::EMBLEM.4 as f32, BOTTOM_MID);
                 let (g, gw, gh) = zoom(s, cover(r, w as f32, h as f32), r.k)?;
                 let mut hit = counter::champion(&g, gw, gh);
                 for (tag, r) in [("mid", MID), ("low", LOW)] {
@@ -540,7 +541,7 @@ impl Detector {
     }
 
     fn note_odd(&mut self, t: &str) {
-        let near = ["ノック", "ダウン", "撃破", "キル"].iter().any(|p| t.contains(p));
+        let near = ["ノック", "タウン", "撃破", "キル"].iter().any(|p| t.contains(p));
         if near && !t.contains([':', '：']) && self.odd.len() < 20 && self.odd.iter().all(|o| similarity(o, t) < 0.6) {
             self.odd.push(t.into());
             self.unknown.push(t.into());
@@ -686,7 +687,7 @@ impl Detector {
 
     fn check_result(&mut self, t: f64, s: &mut dyn Screen, ev: &mut Vec<Timed>) -> Result<()> {
         let (w, h) = s.size();
-        let r = roi(counter::PLACE.0, counter::PLACE.1, counter::PLACE.2, counter::PLACE.3, counter::PLACE.4, TOP_MID);
+        let r = roi(counter::PLACE.0, counter::PLACE.1, counter::PLACE.2, counter::PLACE.3, counter::PLACE.4 as f32, TOP_MID);
         let (g, gw, gh) = zoom(s, cover(r, w as f32, h as f32), r.k)?;
         let place = counter::placement(&g, gw, gh);
         let head = self.read_wide(s, "head", HEAD)?;
@@ -731,7 +732,7 @@ impl Detector {
                 }
             }
             let r = self.result.as_ref().unwrap();
-            if ((r.kills.len() >= 3 || self.tally.seen > 0.) && sure.is_some()) || t - since > 9. {
+            if (sure.is_some() && (r.kills.len() >= 3 || self.tally.seen > 0. || t - since > 5.)) || t - since > 9. {
                 self.finish(t, ev);
             }
             return Ok(());
@@ -836,13 +837,65 @@ impl Detector {
 }
 
 /// 切り抜いて、解像度によらず 1080p 換算の k 倍の大きさに揃える。
-fn zoom(s: &mut dyn Screen, (x, y, rw, rh): (u32, u32, u32, u32), k: u32) -> Result<(Vec<u8>, u32, u32)> {
+fn zoom(s: &mut dyn Screen, (x, y, rw, rh): (u32, u32, u32, u32), k: f32) -> Result<(Vec<u8>, u32, u32)> {
     let (w, h) = s.size();
     let g = s.gray(x, y, rw, rh)?;
     let base = (w as f32 / 1920.).min(h as f32 / 1080.);
-    let k = k as f32 / base;
+    let k = k / base;
     let (dw, dh) = (((rw as f32 * k).round() as u32).max(1), ((rh as f32 * k).round() as u32).max(1));
     Ok((resize(&g, rw, rh, dw, dh), dw, dh))
+}
+
+/// 白い文字だけを残し、白地に黒い文字にする。まわりより明るい細い線を文字とみなす。
+///
+/// Windows の OCR は、ゲーム画面の模様に重なった文字をそのままではほとんど読めない。
+/// 作り物の画面で比べると、これを通すだけで通知がどの条件でも読めるようになり、時間も短くなった。
+fn lift(g: &mut [u8], w: usize, h: usize) {
+    const R: usize = 14;
+    // まわりの平均。横・縦の順に、足し引きしながらずらす
+    let mut across = vec![0u16; w * h];
+    for (row, out) in g.chunks_exact(w).zip(across.chunks_exact_mut(w)) {
+        let mut sum: u32 = row[..R.min(w)].iter().map(|p| *p as u32).sum();
+        for i in 0..w {
+            if i + R < w {
+                sum += row[i + R] as u32;
+            }
+            if i > R {
+                sum -= row[i - R - 1] as u32;
+            }
+            let n = (i + R).min(w - 1) - i.saturating_sub(R) + 1;
+            out[i] = (sum * 16 / n as u32) as u16;
+        }
+    }
+    let mut sum: Vec<u32> = vec![0; w];
+    for y in 0..R.min(h) {
+        sum.iter_mut().zip(&across[y * w..][..w]).for_each(|(s, p)| *s += *p as u32);
+    }
+    for y in 0..h {
+        if y + R < h {
+            sum.iter_mut().zip(&across[(y + R) * w..][..w]).for_each(|(s, p)| *s += *p as u32);
+        }
+        if y > R {
+            sum.iter_mut().zip(&across[(y - R - 1) * w..][..w]).for_each(|(s, p)| *s -= *p as u32);
+        }
+        let n = ((y + R).min(h - 1) - y.saturating_sub(R) + 1) as u32 * 16;
+        for (p, s) in g[y * w..][..w].iter_mut().zip(&sum) {
+            let back = (s / n).max(110) as i32;
+            *p = 255 - ((*p as i32 - back - 12) * 3).clamp(0, 255) as u8;
+        }
+    }
+}
+
+/// 濁点・半濁点を落とす。OCR は「ダ」と「タ」、「ジ」と「シ」をよく取り違える。
+fn plain(t: &str) -> String {
+    t.chars()
+        .map(|c| match c {
+            'ガ'..='ヂ' | 'が'..='ぢ' if c as u32 % 2 == (if c >= 'ガ' { 'ガ' } else { 'が' }) as u32 % 2 => char::from_u32(c as u32 - 1).unwrap(),
+            'ヅ' | 'デ' | 'ド' | 'づ' | 'で' | 'ど' => char::from_u32(c as u32 - 1).unwrap(),
+            'バ' | 'パ' => 'ハ',
+            _ => c,
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -857,16 +910,18 @@ enum Notice {
 /// 文面はシーズンで変わる。相手の名前は暗い赤で読めないことが多いので、白い文字だけで決める。
 /// - シーズン 31: 「ノックダウン: 〜 +150」「〜を撃破」「アシスト、〜を撃破」
 /// - 2023 年: 「〜をノックダウン」「〜を撃破」「〜の撃破をアシスト」
+///
+/// t は plain() を通したもの。
 fn notice(t: &str) -> Option<(Notice, &str)> {
     // 字幕は「名前: 台詞」。通知の文言より前にコロンがあれば字幕
     let line = |i: usize| !t[..i].contains([':', '：', ';', '；']);
     if t.contains("アシス") || t.contains("シスト") || t.contains("の撃破") {
         return Some((Notice::Assist, ""));
     }
-    if let Some(i) = t.find("ノックダウン").filter(|i| line(*i)) {
-        let rest = &t[i + "ノックダウン".len()..];
-        // 「ノックダウンシールド」「ノックダウン時」「ノックダウンした」ではない
-        if !rest.starts_with(['シ', 'ジ', '時', '中', '状', 'さ', 'し', 'す', 'の', 'を', 'で', 'は', 'が', 'か', 'に', '回', '数']) {
+    if let Some(i) = t.find("ノックタウン").filter(|i| line(*i)) {
+        let rest = &t[i + "ノックタウン".len()..];
+        // 「ノックタウンシールド」「ノックタウン時」「ノックタウンした」ではない
+        if !rest.starts_with(['シ', '時', '中', '状', 'さ', 'し', 'す', 'の', 'を', 'て', 'は', 'か', 'に', '回', '数']) {
             // 後ろの「+150」は進化ポイント
             let name = rest.split('+').next().unwrap_or("").trim_start_matches(|c: char| !c.is_alphanumeric());
             return Some((Notice::Knock, if name.is_empty() { t[..i].trim_end_matches('を') } else { name }));
@@ -888,7 +943,7 @@ fn notice(t: &str) -> Option<(Notice, &str)> {
 /// 画面の中央に揃った行を、上から (左端, 文字) で返す。
 /// 字幕は左端が揃っているので、2 行目以降で「名前:」がなくても除ける。
 fn centered(lines: &[Line]) -> Vec<(f32, String)> {
-    join_rows(lines).into_iter().filter(|r| r.0 >= NOTE_LEFT).collect()
+    join_rows(lines).into_iter().filter(|r| r.0 >= NOTE_LEFT).map(|(x, t)| (x, plain(&t))).collect()
 }
 
 /// 先頭のクラブ名 "[ABCD]" を外す。キルログには付かないため。
@@ -1011,18 +1066,26 @@ fn squads(lines: &[Line]) -> Option<Option<u32>> {
 
 /// 結果画面の「部隊の順位 6位」。数字だけ別の行に切れることもある。
 fn rank(head: &[Line]) -> Option<u32> {
-    head.iter().map(|l| l.text.clone()).chain(join_rows(head).into_iter().map(|r| r.1)).find_map(|t| {
-        t.match_indices('位').find_map(|(i, _)| {
-            let d: String = t[..i].chars().rev().map_while(|c| digit(c).and_then(|d| char::from_digit(d, 10))).collect();
-            let n: u32 = d.chars().rev().collect::<String>().parse().ok()?;
-            (1..=30).contains(&n).then_some(n)
+    let ok = |n: &u32| (1..=30).contains(n);
+    // 「位」は「イ並」などに割れやすいので、「順位」の後ろの数字でも決める
+    let after = head.iter().find_map(|l| {
+        let t = l.text.split("順位").nth(1)?;
+        t.chars().map_while(|c| c.to_digit(10)).fold(None, |a: Option<u32>, d| Some(a.unwrap_or(0).min(99) * 10 + d)).filter(ok)
+    });
+    after.or_else(|| {
+        head.iter().map(|l| l.text.clone()).chain(join_rows(head).into_iter().map(|r| r.1)).find_map(|t| {
+            t.match_indices('位').find_map(|(i, _)| {
+                let d: String = t[..i].chars().rev().map_while(|c| digit(c).and_then(|d| char::from_digit(d, 10))).collect();
+                let n: u32 = d.chars().rev().collect::<String>().parse().ok()?;
+                Some(n).filter(ok)
+            })
         })
     })
 }
 
 fn is_champion(t: &str) -> bool {
     let u: String = t.to_uppercase().chars().filter(|c| c.is_ascii_alphabetic()).collect();
-    ["CHAMPION", "HAMPION", "CHAMPIO"].iter().any(|p| u.contains(p))
+    ["AMPION", "CHAMPIO"].iter().any(|p| u.contains(p))
 }
 
 /// "5/3/5" の先頭 (キル数)。
@@ -1039,7 +1102,7 @@ fn kda(t: &str) -> Option<u32> {
 fn own_leader(feed: &[Line], own: &str) -> bool {
     const ROW: f32 = 32.;
     feed.iter()
-        .filter(|l| l.text.contains("キルリーダーにな") || l.text.contains("新しいキルリ"))
+        .filter(|l| plain(&l.text).contains("キルリーターにな") || l.text.contains("新しいキルリ"))
         .any(|a| {
             feed.iter()
                 .filter(|l| (-0.5 * ROW..1.6 * ROW).contains(&(l.y - a.y)))
@@ -1089,7 +1152,9 @@ mod tests {
         assert_eq!(squads(&l("59")), None);
         assert_eq!(rank(&l("部隊の順位6位")), Some(6));
         assert_eq!(rank(&l("部隊の順位12位部隊の合計キル4")), Some(12));
+        assert_eq!(rank(&l("部隊。順位4イ並")), Some(4));
         assert_eq!(rank(&l("部隊の順位")), None);
+        assert_eq!(plain("ノックダウン与ダメージが行づパでポ"), "ノックタウン与タメーシか行つハてポ");
         assert_eq!(kda("5/3/5"), Some(5));
         assert_eq!(kda("12/0/9"), Some(12));
         assert_eq!(kda("K/A/K"), None);
@@ -1105,6 +1170,19 @@ mod tests {
         assert!(!own_leader(&f(&[(ann, 33.), ("otherPlayer", 65.), ("summon_92", 97.)]), "summon_92"));
         assert!(own_leader(&f(&[(ann, 33.), ("summon92", 64.)]), "summon_92"));
         assert!(!own_leader(&f(&[(ann, 33.)]), ""));
+    }
+    #[test]
+    fn lift_keeps_only_thin_bright_strokes() {
+        let (w, h) = (90usize, 60usize);
+        // 明るさの違う 2 つの面に、細い縦線を 1 本ずつ
+        let mut g: Vec<u8> = (0..w * h).map(|i| if i % w < 45 { 40 } else { 180 }).collect();
+        for y in 10..50 {
+            g[y * w + 20] = 250;
+            g[y * w + 70] = 250;
+        }
+        lift(&mut g, w, h);
+        assert!(g[30 * w + 20] < 30 && g[30 * w + 70] < 150);
+        assert!(g[30 * w + 10] == 255 && g[30 * w + 80] == 255 && g[5 * w + 20] == 255);
     }
     #[test]
     fn same_notice_counts_once() {
@@ -1145,13 +1223,13 @@ mod tests {
             ("をノックダウン", ""),
             ("RAVENをノックタウン", "RAVEN"),
         ] {
-            assert_eq!(notice(t), Some((Notice::Knock, name)), "{t}");
+            assert_eq!(notice(&plain(t)), Some((Notice::Knock, name)), "{t}");
         }
         assert_eq!(notice("RAVENを撃破"), Some((Notice::Kill, "RAVEN")));
         assert_eq!(notice("を撃破"), Some((Notice::Kill, "")));
         assert_eq!(notice("RAVENぞ撃破"), Some((Notice::Kill, "RAVEN")));
         for t in ["アシスト、RAVENを撃破", "RAVENの撃破をアシスト", "アシス卜、RAVENを撃破"] {
-            assert_eq!(notice(t).unwrap().0, Notice::Assist, "{t}");
+            assert_eq!(notice(&plain(t)).unwrap().0, Notice::Assist, "{t}");
         }
         for t in [
             "レイス:敵をノックダウンした",
@@ -1164,14 +1242,14 @@ mod tests {
             "撃破",
             "与ダメージ146",
         ] {
-            assert_eq!(notice(t), None, "{t}");
+            assert_eq!(notice(&plain(t)), None, "{t}");
         }
     }
     #[test]
     fn subtitles_are_skipped_by_their_left_edge() {
         let f = |v: &[(&str, f32, f32)]| v.iter().map(|(t, x, y)| Line { text: t.to_string(), x: *x, y: *y }).collect::<Vec<_>>();
         let v = f(&[("敵を", 33., 300.), ("撃破したぞ", 260., 302.), ("RAVEN", 400., 240.), ("ノックダウン:", 260., 241.)]);
-        assert_eq!(centered(&v), [(260., "ノックダウン:RAVEN".to_string())]);
+        assert_eq!(centered(&v), [(260., "ノックタウン:RAVEN".to_string())]);
     }
     #[test]
     fn kill_feed_sides() {
