@@ -48,7 +48,6 @@ ITEMS = {
     "won": (52, "チャンピオン"),
     "rank": (19, "部隊の順位"),
     "squadkills": (19, "部隊の合計キル"),
-    "spectate": (24, "観戦中"),
 }
 out = Path(__file__).parent
 for name, (size, text) in ITEMS.items():
