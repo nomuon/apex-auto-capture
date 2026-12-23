@@ -1,8 +1,8 @@
-//! 画面右上の「キル / アシスト」の数字を、字形の照合だけで読む。
+//! 画面右上の「n 部隊残存」と「キル / アシスト / ノック」を、字形の照合だけで読む。
 //!
 //! 通知と違って試合が終わるまで出続けるので、1 回読み損ねても次で取り返せる。
-//! 数字だけなので OCR も言語パックも要らない。
-//! 字形は 2023 年と 2026 年 (シーズン 31) の画面で同じだった。
+//! OCR も言語パックも要らず、明るい空に重なって薄くなっても読める。
+//! 字形と位置は 2023 年と 2026 年 (シーズン 31) の画面で同じだった。
 
 const H: usize = 16;
 const W: usize = 12;
@@ -32,12 +32,72 @@ const GLYPHS: [[&str; H]; 10] = [
 ];
 
 /// 切り抜きの位置 (1080p 基準で右上に吸着) と、読む前の拡大率。
+/// 「部隊残存」の濃さ (0..=9)。1080p での実寸。
+const TH: usize = 17;
+const TW: usize = 73;
+#[rustfmt::skip]
+const TEXT: [&str; TH] = [
+    "0013631001345554201466551043000353001466666620253145300000000373000000000",
+    "3457875534666677402665783045201563001357765421475347610022223685222222221",
+    "4776667745753268402751685578645786420025520135787667720157777887777777763",
+    "1552015523640066102742764678888776520025520146787655510045568865555555552",
+    "0451005413640274002745730236887311200037766532476323410000037621222222210",
+    "0462036413641672002746720256666302310047668544687656510000047424555555420",
+    "3575467535743860002744743666656535510265237433577534310000366215555678620",
+    "5666666656742672003731575445767775300475136322367534431002684001113577410",
+    "3444444435740375003730485246777873002576567445678656751036872000003653000",
+    "2456565413640057202730387565577861001344676334578546830278873121236753221",
+    "3676567523640027402741597532588763000000475100146547610255674577678876764",
+    "4641014523740017502756862014787676200000473000015787200001474466568865554",
+    "4630003523641048402744410267566347610002651000004882000000463000015620000",
+    "3630003523655887202640015762046204740004630000158851163000463000015620000",
+    "3776667634653441002740048520046200110036510025776772373000463000015630000",
+    "4786677634640000003740022014675100000366200377631367872000463003667620000",
+    "2542113312430000001430000015652000000242000243100025730000242003665310000",
+];
+/// ノックのアイコンの明るさ (0..=9)。白い板に黒い模様。
+const IH: usize = 26;
+const IW: usize = 28;
+#[rustfmt::skip]
+const ICON: [&str; IH] = [
+    "5788999999998877777777888999",
+    "6789999999887665555556678899",
+    "7889998888876555555555557888",
+    "7899998778876566777776656887",
+    "8999987567766678888887766776",
+    "9999875445666678899987766655",
+    "9999864344333457899986433334",
+    "9998743443111246899875311123",
+    "9998754431100135788753110012",
+    "9998765321011113577631100001",
+    "9999886420001112477531010001",
+    "9999987531000112578631110013",
+    "9999987643110124688753110124",
+    "9999987665321246788875311356",
+    "9999876567644456677766544576",
+    "9999976468877665444455677886",
+    "9999986457888864222234689976",
+    "9999987546899763100113689875",
+    "9999988645788752100013688854",
+    "9999998754577642100013688655",
+    "9999999865456631000013676556",
+    "9999999886545542100014665567",
+    "9999999987655653211125666678",
+    "9999999998877775322246777889",
+    "9999999999888876433346788899",
+    "9999999998888876544456889999",
+];
+/// 「n 部隊残存」の範囲 (x, y, w, h, 拡大率)。1080p・右上基準
+pub const SQUADS: (f32, f32, f32, f32, u32) = (1596., 44., 164., 44., 2);
+
 pub const REGION: (f32, f32, f32, f32, u32) = (1440., 86., 440., 40., 2);
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Counters {
-    pub kills: u32,
-    pub assists: u32,
+    /// (キル, アシスト)。どちらも 0 の間は欄が出ない
+    pub kills: Option<(u32, u32)>,
+    /// ノック。0 でキルもアシストも 0 の間は欄が出ない
+    pub knocks: Option<u32>,
 }
 
 /// 明るい画素のかたまり 1 つ。
@@ -166,27 +226,50 @@ fn numbers(g: &[u8], w: usize, h: usize, level: u8) -> Vec<Number> {
     out
 }
 
-/// REGION を拡大した輝度画像から読む。2 つの数が決まった間隔で並んでいるときだけ Some。
-pub fn read(g: &[u8], w: u32, h: u32) -> Option<Counters> {
+/// REGION を拡大した輝度画像から読む。
+pub fn read(g: &[u8], w: u32, h: u32) -> Counters {
     let (w, h) = (w as usize, h as usize);
     if w == 0 || g.len() != w * h {
-        return None;
+        return Default::default();
     }
-    // ふだんは白、暗い演出の間は灰色になる
-    [185, 150].into_iter().find_map(|level| {
+    // キルとアシストは暗い板に白い数字。ふだんは白、暗い演出の間は灰色になる
+    let ka = [185, 150].into_iter().find_map(|level| {
         let n = numbers(g, w, h, level);
         let mut hit = n.iter().zip(n.iter().skip(1)).filter(|(a, b)| {
             // 間に握手のアイコンが入る。1080p で約 52px
-            (92. ..=116.).contains(&(b.x0 - a.x1)) && (a.y - b.y).abs() < 6. && (a.h - b.h).abs() < 7. && a.value < 60 && b.value < 60
-                && on_plate(g, w, a)
+            GAP.contains(&(b.x0 - a.x1)) && (a.y - b.y).abs() < 6. && (a.h - b.h).abs() < 7. && a.value < 60 && b.value < 60
+                && beside(g, w, a) < 130
         });
         let (a, b) = hit.next()?;
-        hit.next().is_none().then_some(Counters { kills: a.value, assists: b.value })
-    })
+        hit.next().is_none().then_some((a.value, b.value, b.x1, b.y))
+    });
+    // ノックは白い板に黒い数字。アイコンを見つけて、すぐ右を読む
+    let (sm, sw, sh) = half(g, w, h);
+    let knocks = locate(&sm, sw, sh, icon(), (IW, IH), 40).filter(|b| b.0 > 0.6).and_then(|(_, x, y)| {
+        let (x0, y0) = ((x + IW) * 2 - 2, y * 2 + 2);
+        let (cw, ch) = (56.min(w - x0.min(w)), 42.min(h - y0));
+        if cw < 20 {
+            return None;
+        }
+        // 赤い演出の間も読めるよう、アイコンの明暗に合わせて反転・引き伸ばす
+        let mut v: Vec<f32> = (y..y + IH).flat_map(|r| &sm[r * sw + x..r * sw + x + IW]).copied().collect();
+        v.sort_unstable_by(f32::total_cmp);
+        let (lo, hi) = (v[v.len() / 20], v[v.len() * 7 / 10]);
+        let c: Vec<u8> =
+            (y0..y0 + ch).flat_map(|r| &g[r * w + x0..r * w + x0 + cw]).map(|p| ((hi - *p as f32) / (hi - lo).max(8.) * 255.).clamp(0., 255.) as u8).collect();
+        [128, 100, 165, 75].into_iter().find_map(|level| {
+            let n = numbers(&c, cw, ch, level);
+            let n = n.first()?;
+            (n.x0 <= 16. && n.value < 60).then_some(n.value)
+        })
+    });
+    Counters { kills: ka.map(|k| (k.0, k.1)), knocks }
 }
+/// 数字と次の数字の間 (アイコンが入る)
+const GAP: std::ops::RangeInclusive<f32> = 90. ..=118.;
 
-/// 数字のまわりが暗い板か。空や雪の模様を数字と間違えないため。
-fn on_plate(g: &[u8], w: usize, n: &Number) -> bool {
+/// 数字の左右の明るさ (中央値)。空や雪の模様を数字と間違えないよう、板の色を確かめる。
+fn beside(g: &[u8], w: usize, n: &Number) -> u8 {
     let (y0, y1) = (n.y as usize, (n.y + n.h) as usize);
     let side = |x: f32| -> Vec<u8> {
         let x = (x.max(0.) as usize).min(w - 1);
@@ -195,7 +278,95 @@ fn on_plate(g: &[u8], w: usize, n: &Number) -> bool {
     let mut v = side(n.x0 - 5.);
     v.extend(side(n.x1 + 5.));
     v.sort_unstable();
-    v[v.len() / 2] < 130
+    v[v.len() / 2]
+}
+
+fn centre(rows: &[&str]) -> Vec<f32> {
+    let v: Vec<f32> = rows.iter().flat_map(|r| r.bytes().map(|b| (b - b'0') as f32)).collect();
+    let m = v.iter().sum::<f32>() / v.len() as f32;
+    v.iter().map(|x| x - m).collect()
+}
+fn text() -> &'static [f32] {
+    static T: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+    T.get_or_init(|| centre(&TEXT))
+}
+fn icon() -> &'static [f32] {
+    static T: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+    T.get_or_init(|| centre(&ICON))
+}
+
+/// 2 倍の画像を 1080p の実寸に戻す。
+fn half(g: &[u8], w: usize, h: usize) -> (Vec<f32>, usize, usize) {
+    let (sw, sh) = (w / 2, h / 2);
+    let p = |x: usize, y: usize| g[y * w + x] as f32;
+    let v = (0..sw * sh)
+        .map(|i| {
+            let (x, y) = (i % sw * 2, i / sw * 2);
+            (p(x, y) + p(x + 1, y) + p(x, y + 1) + p(x + 1, y + 1)) / 4.
+        })
+        .collect();
+    (v, sw, sh)
+}
+
+/// 見本 t (平均 0) といちばん似た位置。(似ている度合い -1..=1, x, y)。明るさと濃さの違いは無視する。
+fn locate(s: &[f32], sw: usize, sh: usize, t: &[f32], (tw, th): (usize, usize), from: usize) -> Option<(f32, usize, usize)> {
+    if sw < tw || sh < th {
+        return None;
+    }
+    let tt: f32 = t.iter().map(|v| v * v).sum();
+    let n = (tw * th) as f32;
+    let mut best: Option<(f32, usize, usize)> = None;
+    for y in 0..=sh - th {
+        for x in from.min(sw - tw)..=sw - tw {
+            let (mut sum, mut sq, mut dot) = (0f32, 0f32, 0f32);
+            for r in 0..th {
+                for (p, q) in s[(y + r) * sw + x..][..tw].iter().zip(&t[r * tw..]) {
+                    sum += p;
+                    sq += p * p;
+                    dot += p * q;
+                }
+            }
+            let var = sq - sum * sum / n;
+            if var < 36. * n {
+                continue; // ほぼ一色
+            }
+            let c = dot / (var * tt).sqrt();
+            if best.map_or(true, |b| c > b.0) {
+                best = Some((c, x, y));
+            }
+        }
+    }
+    best
+}
+
+/// SQUADS を拡大した輝度画像に「部隊残存」があれば Some。数も読めれば Some(Some(n))。
+pub fn squads(g: &[u8], w: u32, h: u32) -> Option<Option<u32>> {
+    let (w, h) = (w as usize, h as usize);
+    if g.len() != w * h || w < TW * 2 || h < TH * 2 {
+        return None;
+    }
+    let (sm, sw, sh) = half(g, w, h);
+    // 実画面では、あれば 0.66 以上、なければ 0.24 以下だった
+    let (_, x, y) = locate(&sm, sw, sh, text(), (TW, TH), 24).filter(|b| b.0 > 0.45)?;
+    let (x, y) = (x * 2, y * 2);
+    Some(count(g, w, h, x, y))
+}
+
+/// 「部隊残存」(左上が x, y) のすぐ左の数。
+fn count(g: &[u8], w: usize, h: usize, x: usize, y: usize) -> Option<u32> {
+    // 板の色と文字の色は、確かめた文字そのものから決める
+    let mut v: Vec<u8> = (y..y + TH * 2).flat_map(|r| &g[r * w + x..r * w + x + TW * 2]).copied().collect();
+    v.sort_unstable();
+    let (lo, hi) = (v[v.len() / 5] as f32, v[v.len() * 97 / 100] as f32);
+    let (x0, y0, y1) = (x.saturating_sub(84), y.saturating_sub(8), (y + TH * 2 + 8).min(h));
+    let cw = x - x0;
+    let c: Vec<u8> = (y0..y1).flat_map(|r| &g[r * w + x0..r * w + x]).map(|p| ((*p as f32 - lo) / (hi - lo).max(8.) * 255.).clamp(0., 255.) as u8).collect();
+    [128, 165, 100, 195].into_iter().find_map(|level| {
+        let n = numbers(&c, cw, y1 - y0, level);
+        // 右端の数だけが部隊数
+        let n = n.last()?;
+        ((8. ..=34.).contains(&(cw as f32 - n.x1)) && (1..=30).contains(&n.value)).then_some(n.value)
+    })
 }
 
 /// 試験用: 数字 1 文字の画像 (濃さ, 幅, 高さ)。
@@ -207,10 +378,22 @@ pub fn sample(d: u32) -> (Vec<u8>, usize, usize) {
     (t.iter().flat_map(|r| r[a..b].iter().map(|v| (v * 255.) as u8)).collect(), b - a, H)
 }
 
+/// 試験用: 「部隊残存」の画像 (濃さ, 幅, 高さ)。
+#[doc(hidden)]
+pub fn squads_sample() -> (Vec<u8>, usize, usize) {
+    (TEXT.iter().flat_map(|r| r.bytes().map(|b| (b - b'0') * 28)).collect(), TW, TH)
+}
+
+/// 試験用: ノックのアイコン (明るさ, 幅, 高さ)。
+#[doc(hidden)]
+pub fn icon_sample() -> (Vec<u8>, usize, usize) {
+    (ICON.iter().flat_map(|r| r.bytes().map(|b| (b - b'0') * 28)).collect(), IW, IH)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn canvas(back: u8, plate: bool, nums: &[(f32, u32)], glyph_h: f32) -> Option<Counters> {
+    fn canvas(back: u8, plate: bool, nums: &[(f32, u32)], glyph_h: f32) -> Option<(u32, u32)> {
         let (w, h) = (880usize, 80usize);
         let mut g = vec![back; w * h];
         if plate {
@@ -241,7 +424,7 @@ mod tests {
                 x += sw as f32 * k + 4.;
             }
         }
-        read(&g, w as u32, h as u32)
+        read(&g, w as u32, h as u32).kills
     }
     #[test]
     fn reads_kills_and_assists() {
@@ -249,11 +432,11 @@ mod tests {
             for gh in [24., 34.] {
                 let w = sample(d).1 as f32 * gh / H as f32;
                 let r = canvas(120, true, &[(165., d), (165. + w + 104., 1)], gh);
-                assert_eq!(r, Some(Counters { kills: d, assists: 1 }), "{d} {gh}");
+                assert_eq!(r, Some((d, 1)), "{d} {gh}");
             }
         }
         let w = (sample(1).1 + sample(2).1) as f32 * 34. / 16. + 4.;
-        assert_eq!(canvas(120, true, &[(165., 12), (165. + w + 104., 0)], 34.), Some(Counters { kills: 12, assists: 0 }));
+        assert_eq!(canvas(120, true, &[(165., 12), (165. + w + 104., 0)], 34.), Some((12, 0)));
     }
     #[test]
     fn ignores_other_numbers() {

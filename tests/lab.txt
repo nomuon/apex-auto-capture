@@ -1,1 +1,2 @@
 --test lab -- --nocapture
+--test screens -- --nocapture --test-threads 3

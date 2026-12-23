@@ -25,7 +25,15 @@ ITEMS = {
     "sub5": (25, "コースティック: 被験者を撃破"),
     # 右上
     "squads20": (20, "20 部隊残存"),
+    "squads19": (20, "19 部隊残存"),
+    "squads4": (20, "4 部隊残存"),
     "squads3": (20, "3 部隊残存"),
+    # 降下
+    "jumpmaster": (23, "okapi_runがジャンプマスターです"),
+    "aboard": (22, "ドロップシップ内のプレイヤー: 48"),
+    "follow": (24, "OKAPI_RUN に同行中"),
+    "unfollow": (22, "ホールド 同行をやめる"),
+    "banphase": (30, "BANするレジェンドを選択"),
     # 左下
     "name": (18, "[ABCD] summon_92"),
     "mate": (18, "okapi_run"),
@@ -37,9 +45,17 @@ ITEMS = {
     "foe3": (20, "minnow_08"),
     # 終わりの画面
     "champion": (120, "CHAMPION"),
+    "emblem": (46, "CHAMPION"),
     "tabs": (24, "観戦        戦闘データ        リザルト"),
-    "wiped": (32, "部隊全滅"),
-    "rank": (22, "部隊の順位 6位"),
+    "tabs31": (30, "ランク        リザルト"),
+    "subtabs31": (22, "リザルト                    経験値                    パス"),
+    "wiped": (44, "部隊全滅"),
+    "won": (52, "チャンピオン"),
+    "rank": (19, "部隊の順位"),
+    "rank4": (48, "4位"),
+    "rank1": (48, "1位"),
+    "squadkills": (19, "部隊の合計キル"),
+    "spectate": (24, "観戦中"),
 }
 out = Path(__file__).parent
 for name, (size, text) in ITEMS.items():

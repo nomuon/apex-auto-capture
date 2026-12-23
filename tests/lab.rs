@@ -57,7 +57,7 @@ fn compare() {
     let ja = Ocr::new("ja").unwrap();
     let mut scenes = vec![];
     for (n, subs) in [("knock", vec![]), ("knock", vec!["sub1", "sub2"]), ("kill", vec!["sub2"]), ("assist", vec!["sub3", "sub4"]), ("knock_old", vec![])] {
-        scenes.push((n, Show { notes: vec![(n, 780.)], subs, count: Some((1, 0)), ..playing() }));
+        scenes.push((n, Show { notes: vec![(n, 780.)], subs, count: (1, 0), ..playing() }));
     }
     for (name, s) in &scenes {
         for seed in [0, 3] {

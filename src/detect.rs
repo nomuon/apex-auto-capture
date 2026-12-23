@@ -3,10 +3,12 @@
 //! 座標は 1920x1080 基準。文言と位置は実際の画面 (日本語 UI、16:9 は 2023 年の録画、
 //! 16:10 はシーズン 31 のスクリーンショット) から採取した。
 //!
-//! 1 つの表示を見落としても取り返せるよう、キルとノックは複数の場所で確かめる。
-//! - 中央下の通知「ノックダウン: 〜」「〜を撃破」(すぐ出るが数秒で消える)
-//! - 右上のキル数 (試合が終わるまで残る)
-//! - 右のキルログの自分の名前 (数秒残る)
+//! 主な手がかりは、試合が終わるまで残る右上の表示 (字形の照合で読む。counter.rs)。
+//! - 「n 部隊残存」: 降下と同時に出る。試合の始まり・終わりと順位
+//! - キル数とノック数: 増えたらイベント
+//!
+//! 中央下の通知「ノックダウン: 〜」「〜を撃破」と右のキルログは OCR で読み、数字が読めないときの補いと、
+//! 早く気付くために使う。
 use crate::counter;
 use crate::ocr::{Line, Ocr};
 use anyhow::Result;
@@ -64,7 +66,9 @@ const NOTE_LEFT: f32 = 620. - 440.;
 const DAMAGE_X: std::ops::Range<f32> = 850. - 440. ..940. - 440.;
 const SELF: Roi = roi(60., 905., 370., 62., 2, BOTTOM_LEFT);
 const SELF_NAME: Roi = roi(160., 955., 280., 44., 3, BOTTOM_LEFT);
+/// OCR で読むときの「n 部隊残存」
 const TOP: Roi = roi(1460., 32., 370., 98., 2, TOP_RIGHT);
+const SQUADS: Roi = roi(counter::SQUADS.0, counter::SQUADS.1, counter::SQUADS.2, counter::SQUADS.3, counter::SQUADS.4, TOP_RIGHT);
 const COUNT: Roi = roi(counter::REGION.0, counter::REGION.1, counter::REGION.2, counter::REGION.3, counter::REGION.4, TOP_RIGHT);
 const FEED: Roi = roi(1200., 190., 630., 260., 2, TOP_RIGHT);
 const MID: Roi = roi(380., 380., 1160., 260., 1, CENTER);
@@ -150,7 +154,7 @@ impl Latch {
     }
 }
 
-/// 自分のキルを数える。中央下の通知と右上のキル数を突き合わせる。
+/// 自分のキル (またはノック) を数える。中央下の通知と右上の数字を突き合わせる。
 ///
 /// 数字が増えればその時点でキル。通知だけのときは数字が増えるのを待ち、数字が読めているのに
 /// 増えなければ捨てる (味方のキルの字幕やアシストを読み違えたもの)。数字が読めない環境では通知を信じる。
@@ -163,15 +167,17 @@ struct Tally {
     wait: Vec<f64>,
     /// 数字が先に増えて、まだ通知と突き合わせていない分 (個数, 時刻)
     ahead: (u32, f64),
-    /// 確認中の数字 (値, 続けて読めた回数)
-    read: (u32, u32),
+    /// 確認中の数字 (値, 続けて読めた回数, 最初に読めた時刻)
+    read: (u32, u32, f64),
     /// 最後に数字が読めた時刻
     seen: f64,
     /// 試合中に最初に読めた数字を受け取ったか
     based: bool,
     since: f64,
-    /// この環境で数字が読めたことがあるか (試合をまたいで引き継ぐ)
+    /// この環境で数字を読めるとみなすか (試合をまたいで引き継ぐ)
     works: bool,
+    /// 数字を一度も読めないまま捨てた通知の数。続くなら、画面が変わって読めなくなったとみなす
+    lost: u32,
 }
 /// 数字は通知とほぼ同時に変わる。読み損ねも見込んで待つ時間
 const CONFIRM: f64 = 3.;
@@ -193,7 +199,8 @@ impl Tally {
     fn counter(&mut self, t: f64, k: u32, out: &mut Vec<f64>) {
         self.seen = t;
         self.works = true;
-        self.read = if self.read.0 == k { (k, self.read.1 + 1) } else { (k, 1) };
+        self.lost = 0;
+        self.read = if self.read.0 == k { (k, self.read.1 + 1, self.read.2) } else { (k, 1, t) };
         // 通知も出ていれば 1 回で信じる
         if self.read.1 < 2 && !(k == self.fired + 1 && !self.wait.is_empty()) {
             return;
@@ -212,7 +219,7 @@ impl Tally {
             let known = self.wait.len().min(n as usize);
             out.extend(self.wait.drain(..known));
             if known == 0 {
-                out.push(t);
+                out.push(self.read.2);
             }
             self.ahead = (n - known as u32, t);
             self.fired = k;
@@ -220,15 +227,17 @@ impl Tally {
             self.fired = k; // 数字が読めない間に通知で数えすぎた
         }
     }
-    /// 待ち終わった通知を片付ける。hud = 右上の残り部隊数が最後に見えた時刻
+    /// 待ち終わった通知を片付ける。hud = 右上の表示はあるのに、この数字の欄がないのを最後に見た時刻
     fn settle(&mut self, t: f64, hud: f64, out: &mut Vec<f64>) {
         let (seen, works) = (self.seen, self.works);
         let mut keep = vec![];
         for w in std::mem::take(&mut self.wait) {
             if t - w < CONFIRM {
                 keep.push(w);
-            } else if seen >= w + 1. || (works && hud >= w + 1.) {
+            } else if seen >= w + 1. {
                 // 増えていない。自分のキルではなかった
+            } else if works && hud >= w + 1. && (seen > 0. || self.lost < 1) {
+                self.lost += (seen < 0.) as u32; // 欄がない = 0 のまま
             } else if works && t - w < CONFIRM_MAX {
                 keep.push(w);
             } else {
@@ -272,14 +281,13 @@ pub struct Detector {
     squad_try: (u32, u32),
     top_seen: f64,
     top_hits: u32,
-    /// 今の試合の残り部隊数を最初に読めた時刻
+    /// 今の試合の残り部隊数を最初に読めた時刻。降下船にいる間は出ず、自分が飛び降りると出る
     first_top: f64,
-    /// 降下船に乗っている表示を最後に見た時刻、降下中の表示を最初に見た時刻
-    aboard: f64,
-    dive: f64,
-    dive_hits: u32,
     kills: u32,
     tally: Tally,
+    knocks: Tally,
+    /// 右上の表示はあるのに、キル・ノックの欄がないのを最後に見た時刻
+    blank: [f64; 2],
     knock: Latch,
     kill: Latch,
     bleed: Latch,
@@ -330,11 +338,10 @@ impl Detector {
             top_seen: -1e9,
             top_hits: 0,
             first_top: -1e9,
-            aboard: -1e9,
-            dive: -1e9,
-            dive_hits: 0,
             kills: 0,
             tally: Tally::default(),
+            knocks: Tally::default(),
+            blank: [-1e9; 2],
             knock: Latch::default(),
             kill: Latch::default(),
             bleed: Latch::default(),
@@ -371,20 +378,10 @@ impl Detector {
         let (w, h) = s.size();
         self.read_at(s, tag, cover(r, w as f32, h as f32), r.k, false)
     }
-    /// 明るい背景に重なった白い文字を読む。
-    fn read_bright(&mut self, s: &mut dyn Screen, l: Layout, tag: &str, r: Roi) -> Result<Vec<Line>> {
-        let (w, h) = s.size();
-        let (mut img, dw, dh) = zoom(s, place(l, r, w as f32, h as f32), r.k)?;
-        img.iter_mut().for_each(|p| *p = (p.saturating_sub(170) as u32 * 3).min(255) as u8);
-        self.ocr(tag, &img, dw, dh, r.k, false)
-    }
     fn read_at(&mut self, s: &mut dyn Screen, tag: &str, at: (u32, u32, u32, u32), k: u32, latin: bool) -> Result<Vec<Line>> {
         let (img, dw, dh) = zoom(s, at, k)?;
-        self.ocr(tag, &img, dw, dh, k, latin)
-    }
-    fn ocr(&mut self, tag: &str, img: &[u8], dw: u32, dh: u32, k: u32, latin: bool) -> Result<Vec<Line>> {
         let o = if latin { self.en.as_ref().unwrap_or(&self.ja) } else { &self.ja };
-        let mut lines = o.read_gray(img, dw, dh)?;
+        let mut lines = o.read_gray(&img, dw, dh)?;
         for l in &mut lines {
             (l.x, l.y) = (l.x / k as f32, l.y / k as f32); // 1080p 換算
         }
@@ -422,13 +419,19 @@ impl Detector {
 
         // --- 残り部隊数: 試合中かどうかの基準
         let missing = self.phase != Phase::Out && t - self.top_seen > 1.6;
-        let endgame = self.squads.map_or(false, |n| n <= 3);
         let mut top = false;
-        if self.tick % 2 == 0 || missing || endgame {
-            let mut found = squads(&self.read(s, l, "top", TOP, false)?);
-            if found.is_none() && (self.phase == Phase::Out || missing) {
-                // 降下中は明るい空に白い文字が重なる。明るい部分だけを引き伸ばしてもう一度読む
-                found = squads(&self.read_bright(s, l, "top+", TOP)?);
+        {
+            let (at, k) = (place(l, SQUADS, w as f32, h as f32), SQUADS.k);
+            let (g, gw, gh) = zoom(s, at, k)?;
+            let mut found = counter::squads(&g, gw, gh);
+            if found.is_some() {
+                // 同じ字形の数字も読めるはず
+                (self.tally.works, self.knocks.works) = (true, true);
+            } else if self.tick % 4 == 0 && (self.phase == Phase::Out || missing) {
+                found = squads(&self.read(s, l, "top", TOP, false)?);
+            }
+            if let Some(t) = &mut self.trace {
+                t("squad", &found.map_or(String::new(), |n| format!("{n:?}")));
             }
             if let Some(n) = found {
                 top = true;
@@ -445,37 +448,35 @@ impl Detector {
                     }
                 }
                 if self.phase == Phase::Out && self.top_hits >= 2 {
-                    self.begin(t, ev);
+                    self.start(t);
+                    ev.push((self.first_top, Event::MatchStart));
                     self.squads = n;
                     self.squad_try = (0, 0);
                 }
             } else {
-                self.top_hits = 0;
+                if t - self.top_seen > 2.5 {
+                    self.top_hits = 0;
+                }
                 self.try_layout += 1;
             }
         }
 
         // --- 中央下の通知
-        if matches!(self.phase, Phase::Out | Phase::Alive) {
+        if self.phase == Phase::Alive {
             let lines = self.read(s, l, "note", NOTE, false)?;
             let hud = t - self.top_seen < 1.2;
             for (x, text) in centered(&lines) {
-                if self.phase == Phase::Out {
-                    self.boarding(t, &text, ev);
-                }
                 // 「与ダメージ: 〜」はノックの通知のすぐ下にだけ出る。HUD のない画面の成績表は除く
-                let damage = hud && self.phase == Phase::Alive && DAMAGE_X.contains(&x) && text.contains("ダメージ") && !text.contains('被');
+                let damage = hud && DAMAGE_X.contains(&x) && text.contains("ダメージ") && !text.contains('被');
                 let Some((n, name)) = notice(&text).or(damage.then_some((Notice::Knock, ""))) else {
-                    if self.phase == Phase::Alive {
-                        self.note_odd(&text);
-                    }
+                    self.note_odd(&text);
                     continue;
                 };
                 match n {
                     Notice::Knock if self.knock.hit(t, name, 1.6) => {
                         self.last_hit = t;
                         self.owed = None;
-                        ev.push((t, Event::Knock));
+                        self.knocks.note(t);
                     }
                     Notice::Kill if self.kill.hit(t, name, 1.6) => {
                         self.last_hit = t;
@@ -491,8 +492,10 @@ impl Detector {
         if self.phase == Phase::Alive {
             self.alive(t, s, l, top, ev)?;
         }
-        let mut kills = vec![];
-        self.tally.settle(t, self.top_seen, &mut kills);
+        let (mut kills, mut knocks) = (vec![], vec![]);
+        self.tally.settle(t, self.blank[0], &mut kills);
+        self.knocks.settle(t, self.blank[1], &mut knocks);
+        self.knocked(t, knocks, ev);
         self.killed(t, kills, ev);
 
         // --- HUD が消えた: 勝利 / 死亡 / 結果
@@ -542,38 +545,6 @@ impl Detector {
         }
     }
 
-    /// 降下船と降下中の表示。残り部隊数が読めるより早く、降下の始まりがわかる。
-    fn boarding(&mut self, t: f64, text: &str, ev: &mut Vec<Timed>) {
-        if text.contains([':', '：']) {
-            return;
-        }
-        if text.contains("ジャンプマス") || text.contains("ンプマスター") {
-            self.aboard = t;
-        } else if text.contains("同行中") || text.contains("同行をやめ") {
-            if t - self.dive > 60. {
-                self.dive = t;
-                self.dive_hits = 0;
-            }
-            self.dive_hits += 1;
-            if self.dive_hits == 2 {
-                self.begin(t, ev);
-            }
-        }
-    }
-
-    /// 試合の始まり。時刻は、見えた手がかりのうちいちばん早い降下の時点まで戻す。
-    fn begin(&mut self, t: f64, ev: &mut Vec<Timed>) {
-        let mut at = t;
-        for c in [self.first_top, self.dive, self.aboard] {
-            if t - c < 60. {
-                at = at.min(c);
-            }
-        }
-        self.start(t);
-        self.top_seen = t;
-        ev.push((at, Event::MatchStart));
-    }
-
     /// 自分が生きている間の判定。
     fn alive(&mut self, t: f64, s: &mut dyn Screen, l: Layout, top: bool, ev: &mut Vec<Timed>) -> Result<()> {
         let lines = self.read(s, l, "self", SELF, false)?;
@@ -583,20 +554,32 @@ impl Detector {
             ev.push((t, Event::Knocked));
         }
 
-        // --- 右上のキル数
+        // --- 右上のキル数とノック数
         let (w, h) = s.size();
         let (g, gw, gh) = zoom(s, place(l, COUNT, w as f32, h as f32), COUNT.k)?;
         let n = counter::read(&g, gw, gh);
         if let Some(t) = &mut self.trace {
-            t("count", &n.map_or(String::new(), |n| format!("{}/{}", n.kills, n.assists)));
+            t("count", &format!("{:?} {:?}", n.kills, n.knocks));
         }
-        if let Some(n) = n {
-            // 観戦に移ると味方の数字になる。自分の名前のままかを確かめてから数える
-            if n.kills <= self.tally.fired || !self.watching(s, l)? {
-                let mut kills = vec![];
-                self.tally.counter(t, n.kills, &mut kills);
-                self.killed(t, kills, ev);
+        if top && n.kills.is_none() {
+            self.blank[0] = t;
+            if n.knocks.is_none() {
+                self.blank[1] = t;
             }
+        }
+        let k = (n.kills.map(|k| k.0), n.knocks);
+        let more = k.0.map_or(false, |k| k > self.tally.fired) || k.1.map_or(false, |k| k > self.knocks.fired);
+        // 観戦に移ると味方の数字になる。増えたときは、自分の名前のままかを確かめてから数える
+        if !more || !self.watching(s, l)? {
+            let (mut kills, mut knocks) = (vec![], vec![]);
+            if let Some(k) = k.1 {
+                self.knocks.counter(t, k, &mut knocks);
+            }
+            if let Some(k) = k.0 {
+                self.tally.counter(t, k, &mut kills);
+            }
+            self.knocked(t, knocks, ev);
+            self.killed(t, kills, ev);
         }
 
         // --- 左下の名前: 自分の名前を覚え、他人に変わったら観戦 = 倒された
@@ -623,7 +606,7 @@ impl Detector {
                     None => {}
                 }
             }
-            if self.rows[0].step(n[0]) && t - self.last_hit > 8. {
+            if self.rows[0].step(n[0]) && t - self.last_hit > 8. && self.knocks.seen < 0. {
                 self.owed = Some(t);
             }
             if self.rows[1].step(n[1]) {
@@ -661,6 +644,13 @@ impl Detector {
         Ok(now.chars().count() >= 3 && similarity(&now, &own) < 0.35)
     }
 
+    fn knocked(&mut self, t: f64, at: Vec<f64>, ev: &mut Vec<Timed>) {
+        if !at.is_empty() {
+            self.last_hit = t;
+            self.owed = None;
+        }
+        ev.extend(at.into_iter().map(|w| (w, Event::Knock)));
+    }
     fn killed(&mut self, t: f64, at: Vec<f64>, ev: &mut Vec<Timed>) {
         if !at.is_empty() {
             (self.last_hit, self.last_kill) = (t, t);
@@ -779,7 +769,9 @@ impl Detector {
         self.phase = Phase::Alive;
         self.kills = 0;
         // ロビーに戻らず次へ進んでも、前の試合の名前と数字を引きずらない
-        self.tally = Tally::new(t, self.tally.works);
+        self.tally = Tally { lost: self.tally.lost, ..Tally::new(t, self.tally.works) };
+        self.knocks = Tally { lost: self.knocks.lost, ..Tally::new(t, self.knocks.works) };
+        self.blank = [-1e9; 2];
         self.names.clear();
         self.odd.clear();
         self.rows = Default::default();
@@ -794,8 +786,10 @@ impl Detector {
 
     fn finish(&mut self, t: f64, ev: &mut Vec<Timed>) {
         // 確認待ちのまま試合が終わったキル
-        let mut kills = vec![];
-        self.tally.settle(t + CONFIRM_MAX, self.top_seen, &mut kills);
+        let (mut kills, mut knocks) = (vec![], vec![]);
+        self.tally.settle(t + CONFIRM_MAX, self.blank[0], &mut kills);
+        self.knocks.settle(t + CONFIRM_MAX, self.blank[1], &mut knocks);
+        self.knocked(t, knocks, ev);
         self.killed(t, kills, ev);
         let r = self.result.take();
         let placement = if self.phase == Phase::Won {
@@ -814,8 +808,7 @@ impl Detector {
         self.phase = Phase::Out;
         self.squads = None;
         self.top_hits = 0;
-        self.dive_hits = 0;
-        (self.aboard, self.dive, self.recap) = (-1e9, -1e9, -1e9);
+        self.recap = -1e9;
         // 全滅・勝利の瞬間は、HUD が消えたとき
         ev.push((self.top_seen.min(t), Event::MatchEnd { placement, kills }));
     }
