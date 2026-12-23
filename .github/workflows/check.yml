@@ -1,0 +1,25 @@
+# main 以外への push で、Windows 上のビルドと検査を行う。
+name: check
+on:
+  push:
+    branches-ignore: [main]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - run: |
+          Get-ComputerInfo OsName, OsVersion | Format-List
+          Get-WindowsCapability -Online -Name 'Language.OCR*' | Where-Object Name -match 'ja|en-US' | Format-Table Name, State
+          $t = Get-Date
+          Add-WindowsCapability -Online -Name 'Language.OCR~~~ja-JP~0.0.1.0'
+          "took $((Get-Date) - $t)"
+      - shell: powershell
+        run: |
+          [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime] | Out-Null
+          [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages | Select-Object LanguageTag
+          Get-ChildItem C:\Windows\Fonts | Where-Object Name -match 'goth|meiryo|yu|noto' | Select-Object Name
