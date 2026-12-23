@@ -96,10 +96,10 @@ fn a_whole_match_with_a_loss() {
                 (Show { notes: vec![("knock", 780.)], subs: vec!["sub2"], knocks: 1, ..playing() }, 4),
                 (Show { knocks: 1, ..playing() }, 6),
                 (Show { notes: vec![("kill", 780.)], count: (1, 0), knocks: 1, ..playing() }, 4),
-                (Show { count: (1, 0), knocks: 1, ..playing() }, 20),
-                (down, 8),
+                (Show { squads: 4, count: (1, 0), knocks: 1, ..playing() }, 20),
+                (Show { squads: 4, ..down }, 8),
                 (Show::default(), 4),
-                (Show { result: Some((157., "wiped", Some("rank4"))), ..Default::default() }, 24),
+                (Show { result: Some((157., "wiped", Some(4))), ..Default::default() }, 24),
             ],
         );
         let e = names(&v);
@@ -126,8 +126,8 @@ fn placement_does_not_need_the_result_screen() {
         // 結果画面の順位が読めたら、そちらを採る。帯の位置は 2 通り、順位は見出しより遅れて出る
         for y in [157., 192.] {
             let res = |r| Show { result: Some((y, "wiped", r)), ..gone() };
-            let down = Show { bleed: true, ..left(19) };
-            let v = play(size, &[(playing(), 8), (left(19), 12), (down, 8), (gone(), 6), (res(None), 6), (res(Some("rank4")), 16)]);
+            let down = Show { bleed: true, ..left(5) };
+            let v = play(size, &[(playing(), 8), (left(5), 12), (down, 8), (gone(), 6), (res(None), 6), (res(Some(4)), 16)]);
             let end = v.last().unwrap();
             assert_eq!(end.1, Event::MatchEnd { placement: Some(4), kills: 0 }, "{size:?} y={y} {v:?}");
         }
@@ -179,7 +179,7 @@ fn a_win() {
         for big in [true, false] {
             let last = Show { squads: 3, ..playing() };
             let won = Show { champion: Some(big), ..Default::default() };
-            let res = Show { result: Some((192., "won", Some("rank1"))), ..Default::default() };
+            let res = Show { result: Some((192., "won", Some(1))), ..Default::default() };
             let v = play(size, &[(playing(), 6), (last, 10), (won, 8), (Show::default(), 20), (res, 24)]);
             assert_eq!(names(&v), [Event::MatchStart, Event::Champion, Event::MatchEnd { placement: Some(1), kills: 0 }], "{size:?} {big}");
         }

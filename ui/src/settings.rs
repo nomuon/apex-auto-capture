@@ -236,7 +236,7 @@ fn manual(app: &mut App, ui: &mut Ui, c: &mut Col) {
     let k = EventKind::Manual;
     let mut e = app.cfg.rule(k);
     let note = if e.whole_match {
-        tr("試合が終わると保存します。試合中でなければ、前後の秒数で残します", "Saved when the match ends. Outside a match, the seconds are used")
+        tr("試合が終わると保存。試合中でなければ前後の秒数で保存", "Saved when the match ends. Outside a match, saves by seconds")
     } else {
         tr("キーを押した時点の前後を保存します", "Saves around the moment you press the key")
     };

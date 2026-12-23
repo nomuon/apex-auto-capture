@@ -319,8 +319,8 @@ pub struct Detector {
 struct ResultScreen {
     since: f64,
     kills: Vec<u32>,
-    /// 画面に書かれた順位
-    rank: Option<u32>,
+    /// 画面に書かれた順位と、続けて読めた回数
+    rank: Option<(u32, u32)>,
 }
 
 impl Detector {
@@ -666,7 +666,8 @@ impl Detector {
         self.phase = Phase::Dead;
         self.respawn_hits = 0;
         self.foreign = 0;
-        ev.push((t, Event::Killed));
+        // 全滅して結果画面で気付いたときは、HUD が消えた時点
+        ev.push((if t - self.top_seen > 1.6 { self.top_seen } else { t }, Event::Killed));
     }
 
     /// 残り部隊数を更新する。試合中は減る一方なので、増加は誤読か次の試合。
@@ -684,37 +685,53 @@ impl Detector {
     }
 
     fn check_result(&mut self, t: f64, s: &mut dyn Screen, ev: &mut Vec<Timed>) -> Result<()> {
+        let (w, h) = s.size();
+        let r = roi(counter::PLACE.0, counter::PLACE.1, counter::PLACE.2, counter::PLACE.3, counter::PLACE.4, TOP_MID);
+        let (g, gw, gh) = zoom(s, cover(r, w as f32, h as f32), r.k)?;
+        let place = counter::placement(&g, gw, gh);
         let head = self.read_wide(s, "head", HEAD)?;
         let has = |p: &str| head.iter().any(|l| l.text.contains(p));
         // キルログにも「部隊全滅」と出るので、右寄りのものは除く
         let wiped = head.iter().any(|l| l.text.contains("全滅") && l.x < 1300.);
-        let result = wiped || has("順位") || has("合計キル") || (has("チャンピオン") && (has("リザルト") || has("リサルト")));
+        let result = place.is_some() || wiped || has("順位") || has("合計キル") || (has("チャンピオン") && (has("リザルト") || has("リサルト")));
         if result || has("戦闘デ") || has("戦闘テ") {
             self.recap = t;
-            if result && has("チャンピオン") && self.phase == Phase::Alive {
-                self.phase = Phase::Won;
-                ev.push((t, Event::Champion));
-            }
-            if self.phase == Phase::Alive {
-                self.die(t, ev);
-            }
             if !result {
+                if self.phase == Phase::Alive {
+                    self.die(t, ev);
+                }
                 return Ok(());
             }
-            let rank = rank(&head);
+            let rank = place.flatten().or_else(|| rank(&head));
             let since = self.result.get_or_insert(ResultScreen { since: t, kills: vec![], rank: None }).since;
             // 見出しより遅れて出るので、読めるまで何度か見る
             let r = self.result.as_mut().unwrap();
-            r.rank = rank.or(r.rank);
-            // メニュー類は 16:9 領域に収まるとは限らないので両方試す
-            for l in [Layout::Anchored, Layout::Boxed] {
-                if let Some(k) = self.own_kills(s, l)? {
-                    self.result.as_mut().unwrap().kills.push(k);
-                    break;
+            r.rank = match (rank, r.rank) {
+                (Some(n), Some((m, k))) if n == m => Some((n, k + 1)),
+                (Some(n), _) => Some((n, 1)),
+                (None, old) => old,
+            };
+            let sure = r.rank.filter(|r| r.1 >= 2).map(|r| r.0);
+            if self.phase == Phase::Alive {
+                if has("チャンピオン") || sure == Some(1) {
+                    self.phase = Phase::Won;
+                    ev.push((self.top_seen, Event::Champion));
+                } else if wiped || sure.is_some() || t - since > 5. {
+                    self.die(t, ev);
+                }
+            }
+            // 右上の数字が読めていれば、結果画面のキル数は要らない
+            if self.tally.seen < 0. {
+                // メニュー類は 16:9 領域に収まるとは限らないので両方試す
+                for l in [Layout::Anchored, Layout::Boxed] {
+                    if let Some(k) = self.own_kills(s, l)? {
+                        self.result.as_mut().unwrap().kills.push(k);
+                        break;
+                    }
                 }
             }
             let r = self.result.as_ref().unwrap();
-            if (r.kills.len() >= 3 && r.rank.is_some()) || t - since > 9. {
+            if ((r.kills.len() >= 3 || self.tally.seen > 0.) && sure.is_some()) || t - since > 9. {
                 self.finish(t, ev);
             }
             return Ok(());
@@ -798,7 +815,9 @@ impl Detector {
             Some(1)
         } else {
             // 結果画面の順位。見えなければ最後に読めた残り部隊数で、これより下の順位にはならない
-            r.as_ref().and_then(|r| r.rank).or(self.squads)
+            let written = r.as_ref().and_then(|r| r.rank).map(|r| r.0);
+            // 残り部隊数とかけ離れた読みは誤読
+            written.filter(|n| self.squads.map_or(true, |s| s.abs_diff(*n) <= 2)).or(self.squads)
         };
         let read = r.and_then(|r| {
             let mut k = r.kills;

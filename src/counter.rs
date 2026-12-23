@@ -114,6 +114,43 @@ const CHAMPION: [&str; CH] = [
 /// 紋章の範囲 (x, y, w, h, 拡大率)。1080p・中央下基準
 pub const EMBLEM: (f32, f32, f32, f32, u32) = (770., 930., 380., 110., 1);
 
+/// 結果画面の「6位」の「位」の濃さ (0..=9)。1080p の半分の大きさ。
+const RH: usize = 28;
+const RW: usize = 32;
+#[rustfmt::skip]
+const RANK: [&str; RH] = [
+    "22122126631111111256311111111111",
+    "11111149830111110389500000000000",
+    "11111279611010010389500000000000",
+    "11111598411111110388501000000000",
+    "11113896111111110389500000000000",
+    "11127983133333333589633333333200",
+    "11158951278888888999888888888610",
+    "11488831267777777777777777777510",
+    "13888831122222222222222222222100",
+    "38998831100012100010110023100000",
+    "79878831111167311111110278610000",
+    "98548831111179611011110389500000",
+    "85138831111059721111111588300000",
+    "41038831111049830100111697200000",
+    "11138831111138941001102896100000",
+    "11138831111117961001104894000000",
+    "11138831111105972111015982000000",
+    "11138831111104983011017961000000",
+    "11138831111113884011038940100000",
+    "11138831111102885111058821000000",
+    "11138831111112796111179611000000",
+    "11138831111111696110388411100000",
+    "11138831111111231001597210000000",
+    "11138831344444444445898544444420",
+    "11138832799999999999999999998951",
+    "11139931576766666666666666666630",
+    "11037730111111111111111111111110",
+    "11112211111111111111001000000000",
+];
+/// 結果画面の順位の範囲 (x, y, w, h, 拡大率)。帯の高さは画面の種類で違う。1080p・中央上基準
+pub const PLACE: (f32, f32, f32, f32, u32) = (1330., 104., 260., 130., 1);
+
 /// 「n 部隊残存」の範囲 (x, y, w, h, 拡大率)。1080p・右上基準
 pub const SQUADS: (f32, f32, f32, f32, u32) = (1596., 44., 164., 44., 2);
 
@@ -235,7 +272,7 @@ struct Number {
 fn numbers(g: &[u8], w: usize, h: usize, level: u8) -> Vec<Number> {
     let mut d: Vec<(Blob, u32)> = blobs(g, w, h, level)
         .into_iter()
-        .filter(|b| (19..=42).contains(&b.h) && b.w <= 30 && b.w * 6 >= b.h)
+        .filter(|b| (19..=50).contains(&b.h) && b.w <= 36 && b.w * 6 >= b.h)
         .filter_map(|b| digit(&b).map(|d| (b, d)))
         .collect();
     d.sort_by_key(|b| b.0.x);
@@ -327,6 +364,11 @@ fn emblem() -> &'static [f32] {
     T.get_or_init(|| centre(&CHAMPION))
 }
 
+fn rank_mark() -> &'static [f32] {
+    static T: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+    T.get_or_init(|| centre(&RANK))
+}
+
 /// 半分の大きさにする。
 fn half(g: &[u8], w: usize, h: usize) -> (Vec<f32>, usize, usize) {
     let (sw, sh) = (w / 2, h / 2);
@@ -382,6 +424,29 @@ pub fn champion(g: &[u8], w: u32, h: u32) -> bool {
     locate(&sm, sw, sh, emblem(), (CW, CH), 0).map_or(false, |b| b.0 > 0.6)
 }
 
+/// PLACE の輝度画像 (1080p の実寸) に「n位」があれば Some。数も読めれば Some(Some(n))。
+pub fn placement(g: &[u8], w: u32, h: u32) -> Option<Option<u32>> {
+    let (w, h) = (w as usize, h as usize);
+    if g.len() != w * h {
+        return None;
+    }
+    let (sm, sw, sh) = half(g, w, h);
+    // 実画面では、あれば 0.91 以上、なければ 0.38 以下だった
+    let (_, x, y) = locate(&sm, sw, sh, rank_mark(), (RW, RH), 10).filter(|b| b.0 > 0.65)?;
+    let mut v: Vec<f32> = (y..y + RH).flat_map(|r| &sm[r * sw + x..r * sw + x + RW]).copied().collect();
+    v.sort_unstable_by(f32::total_cmp);
+    let (lo, hi) = (v[v.len() / 5], v[v.len() * 97 / 100]);
+    // 数字は 1080p の実寸のまま読む。太いので、縮めると穴がつぶれる
+    let (x1, y0) = (x * 2, y * 2);
+    let x0 = x1.saturating_sub(76);
+    let c: Vec<u8> =
+        (y0..y0 + RH * 2).flat_map(|r| &g[r * w + x0..r * w + x1]).map(|p| ((*p as f32 - lo) / (hi - lo).max(8.) * 255.).clamp(0., 255.) as u8).collect();
+    Some([128, 165, 100, 195].into_iter().find_map(|level| {
+        let n = numbers(&c, x1 - x0, RH * 2, level);
+        n.last().map(|n| n.value).filter(|n| (1..=30).contains(n))
+    }))
+}
+
 /// SQUADS を拡大した輝度画像に「部隊残存」があれば Some。数も読めれば Some(Some(n))。
 pub fn squads(g: &[u8], w: u32, h: u32) -> Option<Option<u32>> {
     let (w, h) = (w as usize, h as usize);
@@ -431,6 +496,11 @@ pub fn squads_sample() -> (Vec<u8>, usize, usize) {
 #[doc(hidden)]
 pub fn champion_sample() -> (Vec<u8>, usize, usize) {
     (CHAMPION.iter().flat_map(|r| r.bytes().map(|b| (b - b'0') * 28)).collect(), CW, CH)
+}
+/// 試験用: 「位」(濃さ, 幅, 高さ)。1080p の半分の大きさ。
+#[doc(hidden)]
+pub fn rank_sample() -> (Vec<u8>, usize, usize) {
+    (RANK.iter().flat_map(|r| r.bytes().map(|b| (b - b'0') * 28)).collect(), RW, RH)
 }
 /// 試験用: ノックのアイコン (明るさ, 幅, 高さ)。
 #[doc(hidden)]

@@ -134,7 +134,7 @@ pub struct Show {
     /// 勝った直後の表示 (中央の大きな帯 / 下の小さな紋章)
     pub champion: Option<bool>,
     /// 結果画面。(見出しの帯の y, 見出し, 順位)
-    pub result: Option<(f32, &'static str, Option<&'static str>)>,
+    pub result: Option<(f32, &'static str, Option<u32>)>,
     /// 降下中の明るい空
     pub sky: bool,
     /// 中央下の、降下に関する表示
@@ -156,7 +156,16 @@ pub fn draw(size: (u32, u32), seed: u32, s: &Show) -> Frame {
         h.text(TM, title, 960., y, 0.5);
         if let Some(r) = rank {
             h.text(TM, "rank", 1303., y, 0.);
-            h.text(TM, r, 1407., y, 0.);
+            h.level = 220.;
+            let mut x = 1407.;
+            for d in r.to_string().chars() {
+                let (b, dw, dh) = counter::sample(d.to_digit(10).unwrap());
+                h.stamp(TM, &b, dw, dh, x, y - 21., 42. / dh as f32);
+                x += dw as f32 * 42. / dh as f32 + 4.;
+            }
+            let (b, rw, rh) = counter::rank_sample();
+            h.stamp(TM, &b, rw, rh, x + 4., y - 32., 2.);
+            h.level = 250.;
             h.text(TM, "squadkills", 1569., y, 0.);
         }
         return h.done();
