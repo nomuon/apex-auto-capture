@@ -5,14 +5,14 @@ use apexclip::counter;
 use apexclip::detect::{Detector, Event, Screen};
 use std::path::Path;
 
-struct Hud {
+pub struct Hud {
     w: u32,
     h: u32,
     px: Vec<f32>,
 }
-struct Frame(Vec<u8>, u32, u32);
+pub struct Frame(Vec<u8>, u32, u32);
 
-fn sprite(name: &str) -> (Vec<u8>, usize, usize) {
+pub fn sprite(name: &str) -> (Vec<u8>, usize, usize) {
     let p = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/hud/{name}.png"));
     let mut r = png::Decoder::new(std::fs::File::open(&p).unwrap()).read_info().unwrap();
     let mut b = vec![0; r.output_buffer_size()];
@@ -23,7 +23,7 @@ fn sprite(name: &str) -> (Vec<u8>, usize, usize) {
 
 impl Hud {
     /// まだらな背景。明るさは揺らし、縞と塊を入れて文字以外の線も作る。
-    fn new(w: u32, h: u32, seed: u32) -> Self {
+    pub fn new(w: u32, h: u32, seed: u32) -> Self {
         let mut px = Vec::with_capacity((w * h) as usize);
         let s = seed as f32;
         for y in 0..h {
@@ -37,15 +37,15 @@ impl Hud {
         }
         Self { w, h, px }
     }
-    fn scale(&self) -> f32 {
+    pub fn scale(&self) -> f32 {
         (self.w as f32 / 1920.).min(self.h as f32 / 1080.)
     }
     /// 1080p の座標 (吸着先つき) を画面の座標に。
-    fn at(&self, pin: (f32, f32), x: f32, y: f32) -> (f32, f32) {
+    pub fn at(&self, pin: (f32, f32), x: f32, y: f32) -> (f32, f32) {
         let s = self.scale();
         (x * s + (self.w as f32 - 1920. * s) * pin.0, y * s + (self.h as f32 - 1080. * s) * pin.1)
     }
-    fn plate(&mut self, pin: (f32, f32), r: [f32; 4], level: f32, alpha: f32) {
+    pub fn plate(&mut self, pin: (f32, f32), r: [f32; 4], level: f32, alpha: f32) {
         let s = self.scale();
         let (x, y) = self.at(pin, r[0], r[1]);
         for yy in y as u32..((y + r[3] * s) as u32).min(self.h) {
@@ -56,11 +56,11 @@ impl Hud {
         }
     }
     /// 高さの中心が y になるように描く。align: 0 = x が左端、0.5 = 中央、1 = 右端
-    fn text(&mut self, pin: (f32, f32), name: &str, x: f32, y: f32, align: f32) {
+    pub fn text(&mut self, pin: (f32, f32), name: &str, x: f32, y: f32, align: f32) {
         let (b, w, h) = sprite(name);
         self.stamp(pin, &b, w, h, x - w as f32 * align, y - h as f32 / 2., 1.);
     }
-    fn stamp(&mut self, pin: (f32, f32), b: &[u8], w: usize, h: usize, x: f32, y: f32, k: f32) {
+    pub fn stamp(&mut self, pin: (f32, f32), b: &[u8], w: usize, h: usize, x: f32, y: f32, k: f32) {
         let s = self.scale();
         let (x, y) = self.at(pin, x, y);
         let (dw, dh) = ((w as f32 * k * s) as u32, (h as f32 * k * s) as u32);
@@ -80,7 +80,7 @@ impl Hud {
             }
         }
     }
-    fn done(self) -> Frame {
+    pub fn done(self) -> Frame {
         Frame(self.px.iter().map(|p| *p as u8).collect(), self.w, self.h)
     }
 }
@@ -94,30 +94,30 @@ impl Screen for Frame {
     }
 }
 
-const MID: (f32, f32) = (0.5, 0.5);
-const TR: (f32, f32) = (1., 0.);
-const BL: (f32, f32) = (0., 1.);
-const TM: (f32, f32) = (0.5, 0.);
+pub const MID: (f32, f32) = (0.5, 0.5);
+pub const TR: (f32, f32) = (1., 0.);
+pub const BL: (f32, f32) = (0., 1.);
+pub const TM: (f32, f32) = (0.5, 0.);
 
 /// 画面に出ているもの。
 #[derive(Clone, Default)]
-struct Show {
+pub struct Show {
     /// 中央下の通知 (画像名, 中央からの 1080p での y)
-    notes: Vec<(&'static str, f32)>,
+    pub notes: Vec<(&'static str, f32)>,
     /// 字幕 (上の行から)
-    subs: Vec<&'static str>,
-    squads: &'static str,
+    pub subs: Vec<&'static str>,
+    pub squads: &'static str,
     /// キル, アシスト
-    count: Option<(u32, u32)>,
-    name: &'static str,
-    bleed: bool,
+    pub count: Option<(u32, u32)>,
+    pub name: &'static str,
+    pub bleed: bool,
     /// キルログ (左, 右) 新しい順
-    feed: Vec<(&'static str, &'static str)>,
-    champion: bool,
-    wiped: bool,
+    pub feed: Vec<(&'static str, &'static str)>,
+    pub champion: bool,
+    pub wiped: bool,
 }
 
-fn draw(size: (u32, u32), seed: u32, s: &Show) -> Frame {
+pub fn draw(size: (u32, u32), seed: u32, s: &Show) -> Frame {
     let mut h = Hud::new(size.0, size.1, seed);
     if s.wiped {
         h.plate(TM, [0., 0., 1920., 100.], 40., 0.95);
@@ -182,7 +182,7 @@ fn draw(size: (u32, u32), seed: u32, s: &Show) -> Frame {
 }
 
 /// 日本語 OCR のない PC では飛ばす。CI では REQUIRE_OCR を付けて必ず通す。
-fn ready() -> bool {
+pub fn ready() -> bool {
     match Detector::new() {
         Ok(_) => true,
         Err(e) if std::env::var_os("REQUIRE_OCR").is_none() => {
@@ -194,7 +194,7 @@ fn ready() -> bool {
 }
 
 /// 2fps で (画面, コマ数) を流し、出たイベントを (秒, イベント) で返す。
-fn play(size: (u32, u32), scenes: &[(Show, u32)]) -> Vec<(f64, Event)> {
+pub fn play(size: (u32, u32), scenes: &[(Show, u32)]) -> Vec<(f64, Event)> {
     let mut d = Detector::new().expect("Windows の日本語 OCR が必要");
     if std::env::var_os("TRACE").is_some() {
         d.trace = Some(Box::new(|k, t| println!("      {k:5} {t}")));
@@ -213,12 +213,12 @@ fn play(size: (u32, u32), scenes: &[(Show, u32)]) -> Vec<(f64, Event)> {
     }
     out
 }
-fn names(v: &[(f64, Event)]) -> Vec<Event> {
+pub fn names(v: &[(f64, Event)]) -> Vec<Event> {
     v.iter().map(|e| e.1.clone()).collect()
 }
-const SIZES: [(u32, u32); 4] = [(1920, 1200), (1920, 1080), (2560, 1440), (1680, 1050)];
+pub const SIZES: [(u32, u32); 4] = [(1920, 1200), (1920, 1080), (2560, 1440), (1680, 1050)];
 
-fn playing() -> Show {
+pub fn playing() -> Show {
     Show { squads: "squads20", name: "name", ..Default::default() }
 }
 
