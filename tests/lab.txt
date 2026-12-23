@@ -1,2 +1,3 @@
+stop GitHub Actions 1000000047
 --test lab -- --nocapture
 --test screens -- --nocapture --test-threads 3

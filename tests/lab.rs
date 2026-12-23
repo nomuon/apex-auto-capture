@@ -55,27 +55,46 @@ fn scale(g: &[u8], w: usize, h: usize, k: f32) -> (Vec<u8>, usize, usize) {
 #[test]
 fn compare() {
     let ja = Ocr::new("ja").unwrap();
-    let mut scenes = vec![];
-    for (n, subs) in [("knock", vec![]), ("knock", vec!["sub1", "sub2"]), ("kill", vec!["sub2"]), ("assist", vec!["sub3", "sub4"]), ("knock_old", vec![])] {
-        scenes.push((n, Show { notes: vec![(n, 780.)], subs, count: (1, 0), ..playing() }));
-    }
-    for (name, s) in &scenes {
+    let en = Ocr::new("en-US").unwrap();
+    let on = |n: Vec<(&'static str, f32)>, subs| Show { notes: n, subs, count: (1, 0), ..playing() };
+    let full = vec![("note", 440, 660, 1040, 540)];
+    let small = vec![("self", 60, 1025, 370, 62), ("name", 160, 1075, 280, 44), ("feed", 1200, 190, 630, 260)];
+    let down = Show { bleed: true, feed: vec![("own", "foe"), ("foe2", "own")], ..playing() };
+    let res = |y, t| Show { result: Some((y, t, Some(4))), ..Default::default() };
+    let head = vec![("head", 0, 0, 1920, 238)];
+    let scenes = vec![
+        ("knock", on(vec![("knock", 780.), ("damage", 808.)], vec![]), full.clone()),
+        ("knock+sub", on(vec![("knock", 780.)], vec!["sub1", "sub2"]), full.clone()),
+        ("kill+sub", on(vec![("kill", 780.)], vec!["sub2"]), full.clone()),
+        ("assist+sub", on(vec![("assist", 780.)], vec!["sub3", "sub4"]), full.clone()),
+        ("knock_old", on(vec![("knock_old", 780.)], vec![]), full),
+        ("down", down, small),
+        ("wiped157", res(157., "wiped"), head.clone()),
+        ("won192", res(192., "won"), head),
+        ("champion", Show { champion: Some(true), ..Default::default() }, vec![("mid", 380, 440, 1160, 260)]),
+    ];
+    for (name, s, regions) in &scenes {
         for seed in [0, 3] {
             let mut f = draw((1920, 1200), seed, s);
-            for (tag, x, y, w, h) in [("note", 440, 660, 1040, 540), ("mid", 440, 760, 1040, 260), ("top", 1460, 32, 370, 98), ("name", 160, 1075, 280, 44)] {
+            for &(tag, x, y, w, h) in regions {
                 let g = f.gray(x, y, w, h).unwrap();
                 for k in [1., 1.5, 2., 3.] {
-                    if tag == "note" && k > 2. {
+                    if w as f32 * k > 2000. {
                         continue;
                     }
                     for p in ["raw", "inv", "level", "hat"] {
                         let (a, aw, ah) = scale(&g, w as usize, h as usize, k);
                         let a = prep(p, &a, aw, ah);
-                        let t = std::time::Instant::now();
-                        let l = ja.read_gray(&a, aw as u32, ah as u32);
-                        let ms = t.elapsed().as_millis();
-                        let l = l.map(|l| l.iter().map(|l| l.text.clone()).collect::<Vec<_>>().join(" | ")).unwrap_or_else(|e| format!("ERR {e}"));
-                        println!("LAB|{tag}|{name}/{}|{seed}|{k}|{p}|{ms}ms|{l}", s.subs.len());
+                        for (lang, o) in [("ja", &ja), ("en", &en)] {
+                            if lang == "en" && !["name", "feed"].contains(&tag) {
+                                continue;
+                            }
+                            let t = std::time::Instant::now();
+                            let l = o.read_gray(&a, aw as u32, ah as u32);
+                            let ms = t.elapsed().as_millis();
+                            let l = l.map(|l| l.iter().map(|l| l.text.clone()).collect::<Vec<_>>().join(" | ")).unwrap_or_else(|e| format!("ERR {e}"));
+                            println!("LAB|{tag}|{name}|{seed}|{k}|{p}|{lang}|{ms}ms|{l}");
+                        }
                     }
                 }
             }
