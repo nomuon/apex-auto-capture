@@ -31,7 +31,7 @@ fn main() -> anyhow::Result<()> {
             println!("--- {t:.1}");
         }
         let s = std::time::Instant::now();
-        for e in d.step(t, &mut f)? {
+        for (t, e) in d.step(t, &mut f)? {
             println!("{:3}:{:04.1} {e:?}", (t / 60.) as u32, t % 60.);
         }
         cost += s.elapsed().as_secs_f64();

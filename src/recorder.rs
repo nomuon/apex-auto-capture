@@ -6,8 +6,8 @@ use anyhow::{anyhow, Result};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
-/// 検出の遅れとキーフレーム間隔の分だけ余分に持つ
-const MARGIN: Ticks = 4 * TICKS;
+/// 検出の遅れ (確かめてから出すキルで最大 6 秒) とキーフレーム間隔の分だけ余分に持つ
+const MARGIN: Ticks = 9 * TICKS;
 /// 音声は映像より遅れて届くので、終了時刻を過ぎてもこれだけ待つ
 const GRACE: Ticks = TICKS / 2;
 /// 連続イベントで際限なく伸びるのを防ぐ

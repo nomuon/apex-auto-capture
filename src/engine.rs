@@ -1,7 +1,7 @@
 //! 録画・検出・保存をつなぐ中枢。1 本のスレッドが Recorder を所有する。
 use crate::audio::{Audio, Options};
 use crate::config::{set_language, tr, Config, EventKind};
-use crate::detect::{Detector, Event};
+use crate::detect::{Detector, Event, Timed};
 use crate::ipc::{State, Status};
 use crate::log;
 use crate::mp4::{Packet, Ticks, TICKS};
@@ -19,7 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub enum Msg {
     Video(u32, Out),
     Audio(u32, Packet),
-    Detected(u32, Ticks, Vec<Event>, u32, bool),
+    Detected(u32, Vec<Timed>, u32, bool),
     /// 検出器の準備ができたか (できなければ理由)
     Detector(Option<String>),
     Clip,
@@ -318,11 +318,11 @@ impl Core {
                 let r = self.rec.push(p);
                 self.saved(r);
             }
-            Msg::Detected(g, t, ev, kills, in_match) if g == self.gen => {
+            Msg::Detected(g, ev, kills, in_match) if g == self.gen => {
                 self.in_match = in_match;
                 self.kills = kills;
-                for e in ev {
-                    self.event(e, t);
+                for (t, e) in ev {
+                    self.event(e, (t * TICKS as f64) as Ticks);
                 }
             }
             Msg::Detector(e) => self.detector_error = e,
@@ -475,7 +475,7 @@ fn detect_loop(rx: Receiver<ToDetect>, tx: Sender<Msg>) {
                 let Some(d) = &mut det else { continue };
                 match d.step(t as f64 / TICKS as f64, &mut *s) {
                     Ok(ev) => {
-                        let _ = tx.send(Msg::Detected(g, t, ev, d.kills(), d.in_match()));
+                        let _ = tx.send(Msg::Detected(g, ev, d.kills(), d.in_match()));
                     }
                     Err(e) => log(&format!("detect: {e:#}")),
                 }

@@ -1,6 +1,13 @@
 //! 画面の文字だけからイベントを判定する。ゲームのプロセスには一切触れない。
 //!
-//! 座標は 1920x1080 基準。文言と位置は実際の録画 (日本語 UI) から採取した。
+//! 座標は 1920x1080 基準。文言と位置は実際の画面 (日本語 UI、16:9 は 2023 年の録画、
+//! 16:10 はシーズン 31 のスクリーンショット) から採取した。
+//!
+//! 1 つの表示を見落としても取り返せるよう、キルとノックは複数の場所で確かめる。
+//! - 中央下の通知「ノックダウン: 〜」「〜を撃破」(すぐ出るが数秒で消える)
+//! - 右上のキル数 (試合が終わるまで残る)
+//! - 右のキルログの自分の名前 (数秒残る)
+use crate::counter;
 use crate::ocr::{Line, Ocr};
 use anyhow::Result;
 
@@ -24,6 +31,17 @@ pub enum Event {
     MatchEnd { placement: Option<u32>, kills: u32 },
 }
 
+/// 画面のどこに吸着しているか (0 = 左・上、0.5 = 中央、1 = 右・下)
+type Pin = (f32, f32);
+const TOP_MID: Pin = (0.5, 0.);
+const TOP_RIGHT: Pin = (1., 0.);
+const CENTER: Pin = (0.5, 0.5);
+const BOTTOM_LEFT: Pin = (0., 1.);
+const BOTTOM_MID: Pin = (0.5, 1.);
+
+/// (起きた時刻, イベント)。確かめてから出すものは、時刻が少し前になる。
+pub type Timed = (f64, Event);
+
 #[derive(Clone, Copy)]
 struct Roi {
     x: f32,
@@ -32,25 +50,33 @@ struct Roi {
     h: f32,
     /// OCR 前の拡大率
     k: u32,
+    pin: Pin,
 }
-const fn roi(x: f32, y: f32, w: f32, h: f32, k: u32) -> Roi {
-    Roi { x, y, w, h, k }
+const fn roi(x: f32, y: f32, w: f32, h: f32, k: u32, pin: Pin) -> Roi {
+    Roi { x, y, w, h, k, pin }
 }
-const NOTE: Roi = roi(520., 710., 880., 135., 2);
-const SELF: Roi = roi(150., 915., 260., 48., 2);
-const SELF_NAME: Roi = roi(168., 970., 180., 34., 3);
-const TOP: Roi = roi(1460., 32., 370., 98., 2);
-const FEED: Roi = roi(1260., 190., 570., 250., 1);
-const MID: Roi = roi(380., 380., 1160., 260., 1);
-const LOW: Roi = roi(700., 880., 520., 160., 1);
-const HEAD: Roi = roi(0., 0., 1920., 195., 1);
-const NAMES: Roi = roi(100., 270., 1720., 70., 2);
-const CARD: Roi = roi(100., 375., 1720., 75., 2);
+/// 通知の高さは字幕などの設定で変わるので、画面の下半分を通して読む。
+/// 字幕の行を見分けられるよう、字幕の左端 (約 470) から含める
+const NOTE: Roi = roi(440., 540., 1040., 540., 1, BOTTOM_MID);
+/// 通知は画面の中央揃え。これより左から始まる行は字幕
+const NOTE_LEFT: f32 = 620. - 440.;
+/// 「与ダメージ: 〜」の左端
+const DAMAGE_X: std::ops::Range<f32> = 850. - 440. ..940. - 440.;
+const SELF: Roi = roi(60., 905., 370., 62., 2, BOTTOM_LEFT);
+const SELF_NAME: Roi = roi(160., 955., 280., 44., 3, BOTTOM_LEFT);
+const TOP: Roi = roi(1460., 32., 370., 98., 2, TOP_RIGHT);
+const COUNT: Roi = roi(counter::REGION.0, counter::REGION.1, counter::REGION.2, counter::REGION.3, counter::REGION.4, TOP_RIGHT);
+const FEED: Roi = roi(1200., 190., 630., 260., 2, TOP_RIGHT);
+const MID: Roi = roi(380., 380., 1160., 260., 1, CENTER);
+const LOW: Roi = roi(700., 880., 520., 160., 1, BOTTOM_MID);
+const HEAD: Roi = roi(0., 0., 1920., 195., 1, TOP_MID);
+const NAMES: Roi = roi(100., 270., 1720., 70., 2, TOP_MID);
+const CARD: Roi = roi(100., 375., 1720., 75., 2, TOP_MID);
 
 /// 16:9 以外で HUD がどう置かれるか。残り部隊数が読めた配置に固定する。
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Layout {
-    /// 画面の四辺・中央に吸着
+    /// 画面の四辺・中央に吸着 (Roi::pin)
     Anchored,
     /// 中央の 16:9 領域に収まる
     Boxed,
@@ -64,19 +90,18 @@ fn place(l: Layout, r: Roi, w: f32, h: f32) -> (u32, u32, u32, u32) {
     let (x, y, rw, rh) = match l {
         Layout::Stretched => (r.x * w / 1920., r.y * h / 1080., r.w * w / 1920., r.h * h / 1080.),
         Layout::Boxed => ((w - 1920. * s) / 2. + r.x * s, (h - 1080. * s) / 2. + r.y * s, r.w * s, r.h * s),
-        Layout::Anchored => {
-            // ROI の中心がどの帯にあるかで吸着先を決める
-            let snap = |p: f32, len: f32, full: f32, size: f32| {
-                let extra = size - full * s;
-                let c = (p + len / 2.) / full;
-                p * s + if c < 1. / 3. { 0. } else if c > 2. / 3. { extra } else { extra / 2. }
-            };
-            (snap(r.x, r.w, 1920., w), snap(r.y, r.h, 1080., h), r.w * s, r.h * s)
-        }
+        Layout::Anchored => (r.x * s + (w - 1920. * s) * r.pin.0, r.y * s + (h - 1080. * s) * r.pin.1, r.w * s, r.h * s),
     };
     let x = x.clamp(0., w - 2.) as u32;
     let y = y.clamp(0., h - 2.) as u32;
     (x, y, (rw as u32).clamp(1, w as u32 - x), (rh as u32).clamp(1, h as u32 - y))
+}
+
+/// 吸着先が確かめられていない領域は、ありうる置き方をすべて含む範囲を読む。
+fn cover(r: Roi, w: f32, h: f32) -> (u32, u32, u32, u32) {
+    let (a, b) = (place(Layout::Anchored, r, w, h), place(Layout::Boxed, r, w, h));
+    let (x, y) = (a.0.min(b.0), a.1.min(b.1));
+    (x, y, (a.0 + a.2).max(b.0 + b.2) - x, (a.1 + a.3).max(b.1 + b.3) - y)
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -92,8 +117,8 @@ enum Phase {
 struct Latch {
     last: Option<f64>,
     name: String,
-    /// 別名に見えた回数 (OCR の揺れ対策)
-    diff: u32,
+    /// 別名に見えた (読み, 回数)。OCR の揺れと区別するため、同じ別名が続いたときだけ信じる
+    other: (String, u32),
 }
 impl Latch {
     /// 通知が見えたとき呼ぶ。新しい通知なら true。
@@ -102,24 +127,134 @@ impl Latch {
         self.last = Some(t);
         if fresh {
             self.name = name.into();
-            self.diff = 0;
+            self.other = Default::default();
             return true;
         }
         let long = |s: &str| s.chars().count() >= 3;
         if long(name) && long(&self.name) && similarity(name, &self.name) < 0.25 {
-            self.diff += 1;
-            if self.diff >= 2 {
+            let same = similarity(name, &self.other.0) >= 0.5;
+            self.other = (name.into(), if same { self.other.1 + 1 } else { 1 });
+            if self.other.1 >= 2 {
                 self.name = name.into();
-                self.diff = 0;
+                self.other = Default::default();
                 return true;
             }
-        } else {
-            self.diff = 0;
+        } else if long(name) {
+            self.other = Default::default();
             if !long(&self.name) {
                 self.name = name.into();
             }
         }
         false
+    }
+}
+
+/// 自分のキルを数える。中央下の通知と右上のキル数を突き合わせる。
+///
+/// 数字が増えればその時点でキル。通知だけのときは数字が増えるのを待ち、数字が読めているのに
+/// 増えなければ捨てる (味方のキルの字幕やアシストを読み違えたもの)。数字が読めない環境では通知を信じる。
+/// 数字の欄は自分のキルもアシストも 0 の間は出ない。右上の他の表示があるのに欄がなければ 0 のまま。
+#[derive(Default)]
+struct Tally {
+    /// イベントにしたキル数
+    fired: u32,
+    /// 通知が出て、数字の確認を待っているもの
+    wait: Vec<f64>,
+    /// 数字が先に増えて、まだ通知と突き合わせていない分 (個数, 時刻)
+    ahead: (u32, f64),
+    /// 確認中の数字 (値, 続けて読めた回数)
+    read: (u32, u32),
+    /// 最後に数字が読めた時刻
+    seen: f64,
+    /// 試合中に最初に読めた数字を受け取ったか
+    based: bool,
+    since: f64,
+    /// この環境で数字が読めたことがあるか (試合をまたいで引き継ぐ)
+    works: bool,
+}
+/// 数字は通知とほぼ同時に変わる。読み損ねも見込んで待つ時間
+const CONFIRM: f64 = 3.;
+/// マップを開くなどで右上が隠れているときに、待つ上限
+const CONFIRM_MAX: f64 = 6.;
+impl Tally {
+    fn new(t: f64, works: bool) -> Self {
+        Self { since: t, seen: -1e9, works, ..Default::default() }
+    }
+    /// 「〜を撃破」が出た。
+    fn note(&mut self, t: f64) {
+        if self.ahead.0 > 0 && t - self.ahead.1 < 5. {
+            self.ahead.0 -= 1; // 数字で先に数えた分
+        } else {
+            self.wait.push(t);
+        }
+    }
+    /// 右上のキル数が k と読めた。
+    fn counter(&mut self, t: f64, k: u32, out: &mut Vec<f64>) {
+        self.seen = t;
+        self.works = true;
+        self.read = if self.read.0 == k { (k, self.read.1 + 1) } else { (k, 1) };
+        // 通知も出ていれば 1 回で信じる
+        if self.read.1 < 2 && !(k == self.fired + 1 && !self.wait.is_empty()) {
+            return;
+        }
+        if !std::mem::replace(&mut self.based, true) && t - self.since < 5. {
+            // 試合の途中から見始めた。それまでのキルはイベントにしない
+            self.fired = self.fired.max(k);
+            return;
+        }
+        if k > self.fired {
+            // 1 度に大きく増えるのは誤読を疑い、長めに確かめる
+            if k - self.fired > 3 && self.read.1 < 8 {
+                return;
+            }
+            let n = k - self.fired;
+            let known = self.wait.len().min(n as usize);
+            out.extend(self.wait.drain(..known));
+            if known == 0 {
+                out.push(t);
+            }
+            self.ahead = (n - known as u32, t);
+            self.fired = k;
+        } else if k < self.fired && self.read.1 >= 8 {
+            self.fired = k; // 数字が読めない間に通知で数えすぎた
+        }
+    }
+    /// 待ち終わった通知を片付ける。hud = 右上の残り部隊数が最後に見えた時刻
+    fn settle(&mut self, t: f64, hud: f64, out: &mut Vec<f64>) {
+        let (seen, works) = (self.seen, self.works);
+        let mut keep = vec![];
+        for w in std::mem::take(&mut self.wait) {
+            if t - w < CONFIRM {
+                keep.push(w);
+            } else if seen >= w + 1. || (works && hud >= w + 1.) {
+                // 増えていない。自分のキルではなかった
+            } else if works && t - w < CONFIRM_MAX {
+                keep.push(w);
+            } else {
+                self.fired += 1;
+                out.push(w);
+            }
+        }
+        self.wait = keep;
+    }
+}
+
+/// キルログに自分の名前の行が増えたかを見る。
+#[derive(Default)]
+struct Rows {
+    /// 確定した行数と、確認中の (行数, 回数)
+    now: usize,
+    try_: (usize, u32),
+}
+impl Rows {
+    fn step(&mut self, n: usize) -> bool {
+        self.try_ = if self.try_.0 == n { (n, self.try_.1 + 1) } else { (n, 1) };
+        if self.try_.1 < 2 {
+            return false;
+        }
+        let more = n > self.now;
+        self.now = n;
+        more
     }
 }
 
@@ -137,15 +272,26 @@ pub struct Detector {
     top_seen: f64,
     top_hits: u32,
     kills: u32,
+    tally: Tally,
     knock: Latch,
     kill: Latch,
     bleed: Latch,
     leader: Latch,
     last_kill: f64,
+    /// 最後に自分のノック・キルを見た時刻
+    last_hit: f64,
+    /// キルログの自分の行 (倒した側, 倒された側)
+    rows: [Rows; 2],
+    /// キルログだけに出たノック。通知が遅れて読めるのを少し待つ
+    owed: Option<f64>,
+    /// ダウンした時刻
+    down: f64,
+    /// 左下が他人の名前だった回数 (観戦に移った)
+    foreign: u32,
     names: Vec<(String, u32)>,
     respawn_hits: u32,
     result: Option<ResultScreen>,
-    pending: Vec<Event>,
+    pending: Vec<Timed>,
     /// 診断ログ (領域名, 文字)
     pub trace: Option<Box<dyn FnMut(&str, &str) + Send>>,
 }
@@ -170,11 +316,17 @@ impl Detector {
             top_seen: -1e9,
             top_hits: 0,
             kills: 0,
+            tally: Tally::default(),
             knock: Latch::default(),
             kill: Latch::default(),
             bleed: Latch::default(),
             leader: Latch::default(),
             last_kill: -1e9,
+            last_hit: -1e9,
+            rows: Default::default(),
+            owed: None,
+            down: -1e9,
+            foreign: 0,
             names: vec![],
             respawn_hits: 0,
             result: None,
@@ -189,17 +341,22 @@ impl Detector {
         self.kills
     }
 
-    fn read(&mut self, s: &mut dyn Screen, l: Layout, tag: &str, r: Roi, digits: bool) -> Result<Vec<Line>> {
+    fn read(&mut self, s: &mut dyn Screen, l: Layout, tag: &str, r: Roi, latin: bool) -> Result<Vec<Line>> {
         let (w, h) = s.size();
-        let (x, y, rw, rh) = place(l, r, w as f32, h as f32);
-        let g = s.gray(x, y, rw, rh)?;
-        // 解像度によらず 1080p 換算の文字サイズで OCR にかける
-        let base = (w as f32 / 1920.).min(h as f32 / 1080.);
-        let k = r.k as f32 / base;
-        let (dw, dh) = ((rw as f32 * k) as u32, (rh as f32 * k) as u32);
-        let img = resize(&g, rw, rh, dw, dh);
-        let o = if digits { self.en.as_ref().unwrap_or(&self.ja) } else { &self.ja };
-        let lines = o.read_gray(&img, dw, dh)?;
+        self.read_at(s, tag, place(l, r, w as f32, h as f32), r.k, latin)
+    }
+    /// 吸着先がはっきりしない領域を、広めに読む。
+    fn read_wide(&mut self, s: &mut dyn Screen, tag: &str, r: Roi) -> Result<Vec<Line>> {
+        let (w, h) = s.size();
+        self.read_at(s, tag, cover(r, w as f32, h as f32), r.k, false)
+    }
+    fn read_at(&mut self, s: &mut dyn Screen, tag: &str, at: (u32, u32, u32, u32), k: u32, latin: bool) -> Result<Vec<Line>> {
+        let (img, dw, dh) = zoom(s, at, k)?;
+        let o = if latin { self.en.as_ref().unwrap_or(&self.ja) } else { &self.ja };
+        let mut lines = o.read_gray(&img, dw, dh)?;
+        for l in &mut lines {
+            (l.x, l.y) = (l.x / k as f32, l.y / k as f32); // 1080p 換算
+        }
         if let Some(t) = &mut self.trace {
             t(tag, &lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join(" | "));
         }
@@ -207,7 +364,7 @@ impl Detector {
     }
 
     /// 0.5 秒ごとに呼ぶ。t は単調増加の秒。
-    pub fn step(&mut self, t: f64, s: &mut dyn Screen) -> Result<Vec<Event>> {
+    pub fn step(&mut self, t: f64, s: &mut dyn Screen) -> Result<Vec<Timed>> {
         // 途中の読み取りが失敗しても、判定済みのイベントは次回に渡す
         let mut ev = std::mem::take(&mut self.pending);
         match self.scan(t, s, &mut ev) {
@@ -219,7 +376,7 @@ impl Detector {
         }
     }
 
-    fn scan(&mut self, t: f64, s: &mut dyn Screen, ev: &mut Vec<Event>) -> Result<()> {
+    fn scan(&mut self, t: f64, s: &mut dyn Screen, ev: &mut Vec<Timed>) -> Result<()> {
         let (w, h) = s.size();
         if w < 640 || h < 360 {
             return Ok(());
@@ -246,15 +403,15 @@ impl Detector {
                 if let Some(n) = n {
                     if self.count_squads(n) && self.phase != Phase::Out {
                         // 部隊数が増えた = 結果画面を見ずに次の試合へ入った
-                        self.finish(ev);
+                        self.finish(t, ev);
                     }
                 }
                 if self.phase == Phase::Out && self.top_hits >= 2 {
-                    self.start();
+                    self.start(t);
                     self.squads = n;
                     self.squad_try = (0, 0);
                     self.top_seen = t;
-                    ev.push(Event::MatchStart);
+                    ev.push((t, Event::MatchStart));
                 }
             } else {
                 self.top_hits = 0;
@@ -265,49 +422,45 @@ impl Detector {
         // --- 中央下の通知
         if matches!(self.phase, Phase::Out | Phase::Alive) {
             let lines = self.read(s, l, "note", NOTE, false)?;
-            for ln in lines.iter().map(|l| l.text.as_str()).filter(|x| !x.contains([':', '：'])) {
-                if let Some(i) = ln.find("をノック") {
-                    if self.knock.hit(t, &ln[..i], 1.6) {
-                        ev.push(Event::Knock);
+            let hud = t - self.top_seen < 1.2;
+            for (x, text) in centered(&lines) {
+                // 「与ダメージ: 〜」はノックの通知のすぐ下にだけ出る。HUD のない画面の成績表は除く
+                let damage = hud && self.phase == Phase::Alive && DAMAGE_X.contains(&x) && text.contains("ダメージ") && !text.contains('被');
+                let Some((n, name)) = notice(&text).or(damage.then_some((Notice::Knock, ""))) else { continue };
+                match n {
+                    Notice::Knock if self.knock.hit(t, name, 1.6) => {
+                        self.last_hit = t;
+                        self.owed = None;
+                        ev.push((t, Event::Knock));
                     }
-                } else if let Some(i) = ln.find("を撃破") {
-                    if self.kill.hit(t, &ln[..i], 1.6) {
-                        self.kills += 1;
-                        self.last_kill = t;
-                        ev.push(Event::Kill);
+                    Notice::Kill if self.kill.hit(t, name, 1.6) => {
+                        self.last_hit = t;
+                        self.owed = None;
+                        self.tally.note(t);
                     }
+                    Notice::Assist => self.owed = None,
+                    _ => {}
                 }
             }
         }
 
         if self.phase == Phase::Alive {
-            let lines = self.read(s, l, "self", SELF, false)?;
-            // 赤い点滅で途切れるので、間隔を長めに取って同じダウンとみなす
-            if lines.iter().any(|l| l.text.contains("出血")) && self.bleed.hit(t, "", 15.) {
-                ev.push(Event::Knocked);
-            }
-            if self.tick % 12 == 0 {
-                self.vote_name(s, l)?;
-            }
-            // 新キルリーダーの告知。直前に自分がキルしていれば自分
-            if t - self.last_kill < 6. {
-                let lines = self.read(s, l, "feed", FEED, false)?;
-                if own_leader(&lines, &self.own_name()) && self.leader.hit(t, "", 12.) {
-                    ev.push(Event::KillLeader);
-                }
-            }
+            self.alive(t, s, l, top, ev)?;
         }
+        let mut kills = vec![];
+        self.tally.settle(t, self.top_seen, &mut kills);
+        self.killed(t, kills, ev);
 
         // --- HUD が消えた: 勝利 / 死亡 / 結果
         if self.phase != Phase::Out && !top && t - self.top_seen > 0.9 {
             if self.phase != Phase::Won {
                 let mut hit = false;
                 for (tag, r) in [("mid", MID), ("low", LOW)] {
-                    hit |= self.read(s, l, tag, r, false)?.iter().any(|l| is_champion(&l.text));
+                    hit |= self.read_wide(s, tag, r)?.iter().any(|l| is_champion(&l.text));
                 }
                 if hit {
                     self.phase = Phase::Won;
-                    ev.push(Event::Champion);
+                    ev.push((t, Event::Champion));
                 }
             }
             self.check_result(t, s, ev)?;
@@ -320,6 +473,8 @@ impl Detector {
                 if self.respawn_hits >= 3 {
                     self.phase = Phase::Alive;
                     self.result = None;
+                    self.rows = Default::default();
+                    (self.owed, self.foreign, self.down) = (None, 0, -1e9);
                 }
             } else {
                 self.respawn_hits = 0;
@@ -327,9 +482,112 @@ impl Detector {
         }
 
         if self.phase != Phase::Out && t - self.top_seen > 45. {
-            self.finish(ev);
+            self.finish(t, ev);
         }
         Ok(())
+    }
+
+    /// 自分が生きている間の判定。
+    fn alive(&mut self, t: f64, s: &mut dyn Screen, l: Layout, top: bool, ev: &mut Vec<Timed>) -> Result<()> {
+        let lines = self.read(s, l, "self", SELF, false)?;
+        // 赤い点滅で途切れるので、間隔を長めに取って同じダウンとみなす
+        if lines.iter().any(|l| l.text.contains("出血")) && self.bleed.hit(t, "", 15.) && t - self.down > 15. {
+            self.down = t;
+            ev.push((t, Event::Knocked));
+        }
+
+        // --- 右上のキル数
+        let (w, h) = s.size();
+        let (g, gw, gh) = zoom(s, place(l, COUNT, w as f32, h as f32), COUNT.k)?;
+        let n = counter::read(&g, gw, gh);
+        if let Some(t) = &mut self.trace {
+            t("count", &n.map_or(String::new(), |n| format!("{}/{}", n.kills, n.assists)));
+        }
+        if let Some(n) = n {
+            // 観戦に移ると味方の数字になる。自分の名前のままかを確かめてから数える
+            if n.kills <= self.tally.fired || !self.watching(s, l)? {
+                let mut kills = vec![];
+                self.tally.counter(t, n.kills, &mut kills);
+                self.killed(t, kills, ev);
+            }
+        }
+
+        // --- 左下の名前: 自分の名前を覚え、他人に変わったら観戦 = 倒された
+        if self.tick % 12 == 0 {
+            self.vote_name(s, l)?;
+        }
+        if top && self.tick % 2 == 0 {
+            self.foreign = if self.watching(s, l)? { self.foreign + 1 } else { 0 };
+            if self.foreign >= 4 {
+                self.die(t, ev);
+                return Ok(());
+            }
+        }
+
+        // --- キルログ
+        let own = self.own_name();
+        if self.tick % 2 == 1 && own.chars().count() >= 4 {
+            let lines = self.read(s, l, "feed", FEED, true)?;
+            let mut n = [0; 2];
+            for (_, r) in join_rows(&lines) {
+                match own_side(&r, &own) {
+                    Some(Side::Left) => n[0] += 1,
+                    Some(Side::Right) => n[1] += 1,
+                    None => {}
+                }
+            }
+            if self.rows[0].step(n[0]) && t - self.last_hit > 8. {
+                self.owed = Some(t);
+            }
+            if self.rows[1].step(n[1]) {
+                if t - self.down > 120. {
+                    self.down = t;
+                    ev.push((t, Event::Knocked));
+                } else if t - self.down > 4. {
+                    self.die(t, ev);
+                    return Ok(());
+                }
+            }
+        }
+        if self.owed.map_or(false, |o| t - o >= 1.5) {
+            self.owed = None;
+            self.last_hit = t;
+            ev.push((t, Event::Knock));
+        }
+
+        // 新キルリーダーの告知。直前に自分がキルしていれば自分
+        if t - self.last_kill < 6. {
+            let lines = self.read(s, l, "lead", FEED, false)?;
+            if own_leader(&lines, &own) && self.leader.hit(t, "", 12.) {
+                ev.push((t, Event::KillLeader));
+            }
+        }
+        Ok(())
+    }
+
+    /// 左下が自分以外の名前か。自分の名前がまだ固まっていないときは false。
+    fn watching(&mut self, s: &mut dyn Screen, l: Layout) -> Result<bool> {
+        let Some((own, _)) = self.names.iter().filter(|n| n.1 >= 3).max_by_key(|n| n.1).cloned() else {
+            return Ok(false);
+        };
+        let now = self.read_name(s, l)?;
+        Ok(now.chars().count() >= 3 && similarity(&now, &own) < 0.35)
+    }
+
+    fn killed(&mut self, t: f64, at: Vec<f64>, ev: &mut Vec<Timed>) {
+        if !at.is_empty() {
+            (self.last_hit, self.last_kill) = (t, t);
+            self.owed = None;
+        }
+        ev.extend(at.into_iter().map(|w| (w, Event::Kill)));
+        self.kills = self.tally.fired;
+    }
+
+    fn die(&mut self, t: f64, ev: &mut Vec<Timed>) {
+        self.phase = Phase::Dead;
+        self.respawn_hits = 0;
+        self.foreign = 0;
+        ev.push((t, Event::Killed));
     }
 
     /// 残り部隊数を更新する。試合中は減る一方なので、増加は誤読か次の試合。
@@ -346,45 +604,37 @@ impl Detector {
         false
     }
 
-    fn check_result(&mut self, t: f64, s: &mut dyn Screen, ev: &mut Vec<Event>) -> Result<()> {
-        // メニュー類は 16:9 領域に収まるとは限らないので、HUD と別に両方試す
-        let (w, h) = s.size();
-        let wide = (w as f32 / h as f32 - 16. / 9.).abs() < 0.02;
-        let ls: &[Layout] = if wide { &LAYOUTS[..1] } else { &LAYOUTS[..2] };
-        for &l in ls {
-            let head = self.read(s, l, "head", HEAD, false)?;
-            let has = |p: &str| head.iter().any(|l| l.text.contains(p));
-            let wiped = has("全滅");
-            let result = wiped || has("順位") || has("合計キル") || (has("チャンピオン") && (has("リザルト") || has("リサルト")));
-            if !(result || has("戦闘デ") || has("戦闘テ")) {
-                continue;
-            }
+    fn check_result(&mut self, t: f64, s: &mut dyn Screen, ev: &mut Vec<Timed>) -> Result<()> {
+        let head = self.read_wide(s, "head", HEAD)?;
+        let has = |p: &str| head.iter().any(|l| l.text.contains(p));
+        let result = has("全滅") || has("順位") || has("合計キル") || (has("チャンピオン") && (has("リザルト") || has("リサルト")));
+        if result || has("戦闘デ") || has("戦闘テ") {
             if result && has("チャンピオン") && self.phase == Phase::Alive {
                 self.phase = Phase::Won;
-                ev.push(Event::Champion);
+                ev.push((t, Event::Champion));
             }
             if self.phase == Phase::Alive {
-                self.phase = Phase::Dead;
-                self.respawn_hits = 0;
-                ev.push(Event::Killed);
+                self.die(t, ev);
             }
             if !result {
                 return Ok(());
             }
-            let r = self.result.get_or_insert(ResultScreen { since: t, kills: vec![] });
-            let since = r.since;
-            if let Some(k) = self.own_kills(s, l)? {
-                self.result.as_mut().unwrap().kills.push(k);
+            let since = self.result.get_or_insert(ResultScreen { since: t, kills: vec![] }).since;
+            // メニュー類は 16:9 領域に収まるとは限らないので両方試す
+            for l in [Layout::Anchored, Layout::Boxed] {
+                if let Some(k) = self.own_kills(s, l)? {
+                    self.result.as_mut().unwrap().kills.push(k);
+                    break;
+                }
             }
-            let r = self.result.as_ref().unwrap();
-            if r.kills.len() >= 3 || t - since > 6. {
-                self.finish(ev);
+            if self.result.as_ref().unwrap().kills.len() >= 3 || t - since > 6. {
+                self.finish(t, ev);
             }
             return Ok(());
         }
         // 結果画面を閉じた
         if self.result.as_ref().map_or(false, |r| t - r.since > 2.) {
-            self.finish(ev);
+            self.finish(t, ev);
         }
         Ok(())
     }
@@ -395,7 +645,7 @@ impl Detector {
         let cards = self.read(s, l, "card", CARD, true)?;
         let Some((x, sim)) = names
             .iter()
-            .map(|n| (n.x, similarity(&n.text, &own)))
+            .map(|n| (n.x, similarity(bare_name(&n.text), &own)))
             .max_by(|a, b| a.1.total_cmp(&b.1))
         else {
             return Ok(None);
@@ -405,13 +655,13 @@ impl Detector {
         }
         Ok(cards
             .iter()
-            .filter(|c| (c.x - x).abs() < 150.)
+            .filter(|c| (c.x - x).abs() < 75.)
             .find_map(|c| kda(&c.text)))
     }
 
     fn read_name(&mut self, s: &mut dyn Screen, l: Layout) -> Result<String> {
         let v = self.read(s, l, "name", SELF_NAME, true)?;
-        Ok(v.into_iter().map(|l| l.text).max_by_key(|t| t.len()).unwrap_or_default())
+        Ok(v.iter().map(|l| bare_name(&l.text)).max_by_key(|t| t.len()).unwrap_or_default().into())
     }
 
     fn vote_name(&mut self, s: &mut dyn Screen, l: Layout) -> Result<()> {
@@ -430,17 +680,27 @@ impl Detector {
         self.names.iter().max_by_key(|n| n.1).map(|n| n.0.clone()).unwrap_or_default()
     }
 
-    fn start(&mut self) {
+    fn start(&mut self, t: f64) {
         self.phase = Phase::Alive;
         self.kills = 0;
-        self.last_kill = -1e9;
+        // ロビーに戻らず次へ進んでも、前の試合の名前と数字を引きずらない
+        self.tally = Tally::new(t, self.tally.works);
+        self.names.clear();
+        self.rows = Default::default();
+        self.owed = None;
+        (self.last_kill, self.last_hit, self.down) = (-1e9, -1e9, -1e9);
+        self.foreign = 0;
         self.bleed = Latch::default();
         self.leader = Latch::default();
         self.result = None;
         self.respawn_hits = 0;
     }
 
-    fn finish(&mut self, ev: &mut Vec<Event>) {
+    fn finish(&mut self, t: f64, ev: &mut Vec<Timed>) {
+        // 確認待ちのまま試合が終わったキル
+        let mut kills = vec![];
+        self.tally.settle(t + CONFIRM_MAX, self.top_seen, &mut kills);
+        self.killed(t, kills, ev);
         let r = self.result.take();
         let placement = if self.phase == Phase::Won {
             Some(1)
@@ -458,7 +718,127 @@ impl Detector {
         self.phase = Phase::Out;
         self.squads = None;
         self.top_hits = 0;
-        ev.push(Event::MatchEnd { placement, kills });
+        ev.push((t, Event::MatchEnd { placement, kills }));
+    }
+}
+
+/// 切り抜いて、解像度によらず 1080p 換算の k 倍の大きさに揃える。
+fn zoom(s: &mut dyn Screen, (x, y, rw, rh): (u32, u32, u32, u32), k: u32) -> Result<(Vec<u8>, u32, u32)> {
+    let (w, h) = s.size();
+    let g = s.gray(x, y, rw, rh)?;
+    let base = (w as f32 / 1920.).min(h as f32 / 1080.);
+    let k = k as f32 / base;
+    let (dw, dh) = (((rw as f32 * k).round() as u32).max(1), ((rh as f32 * k).round() as u32).max(1));
+    Ok((resize(&g, rw, rh, dw, dh), dw, dh))
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Notice {
+    Knock,
+    Kill,
+    Assist,
+}
+
+/// 中央下の通知の種類と相手の名前。
+///
+/// 文面はシーズンで変わる。相手の名前は暗い赤で読めないことが多いので、白い文字だけで決める。
+/// - シーズン 31: 「ノックダウン: 〜 +150」「〜を撃破」「アシスト、〜を撃破」
+/// - 2023 年: 「〜をノックダウン」「〜を撃破」「〜の撃破をアシスト」
+fn notice(t: &str) -> Option<(Notice, &str)> {
+    // 字幕は「名前: 台詞」。通知の文言より前にコロンがあれば字幕
+    let line = |i: usize| !t[..i].contains([':', '：', ';', '；']);
+    if t.contains("アシス") || t.contains("シスト") || t.contains("の撃破") {
+        return Some((Notice::Assist, ""));
+    }
+    if let Some(i) = t.find("ノックダウン").filter(|i| line(*i)) {
+        let rest = &t[i + "ノックダウン".len()..];
+        // 「ノックダウンシールド」「ノックダウン時」「ノックダウンした」ではない
+        if !rest.starts_with(['シ', 'ジ', '時', '中', '状', 'さ', 'し', 'す', 'の', 'を', 'で', 'は', 'が', 'か', 'に', '回', '数']) {
+            // 後ろの「+150」は進化ポイント
+            let name = rest.split('+').next().unwrap_or("").trim_start_matches(|c: char| !c.is_alphanumeric());
+            return Some((Notice::Knock, if name.is_empty() { t[..i].trim_end_matches('を') } else { name }));
+        }
+        return None;
+    }
+    if let Some(i) = t.find("をノック").filter(|i| line(*i)) {
+        return Some((Notice::Knock, &t[..i]));
+    }
+    if let Some(i) = t.find("を撃破").filter(|i| line(*i)) {
+        return Some((Notice::Kill, &t[..i]));
+    }
+    // 「を」だけ読み違えた場合
+    let h = t.strip_suffix("撃破").filter(|h| line(h.len()) && h.chars().count() >= 3)?;
+    let i = h.char_indices().next_back()?.0;
+    Some((Notice::Kill, &t[..i]))
+}
+
+/// 画面の中央に揃った行を、上から (左端, 文字) で返す。
+/// 字幕は左端が揃っているので、2 行目以降で「名前:」がなくても除ける。
+fn centered(lines: &[Line]) -> Vec<(f32, String)> {
+    join_rows(lines).into_iter().filter(|r| r.0 >= NOTE_LEFT).collect()
+}
+
+/// 先頭のクラブ名 "[ABCD]" を外す。キルログには付かないため。
+fn bare_name(t: &str) -> &str {
+    match t.char_indices().take(9).find(|c| matches!(c.1, ']' | '］' | '】')) {
+        Some((i, c)) => &t[i + c.len_utf8()..],
+        None => t,
+    }
+}
+
+/// 同じ高さの断片を左から順につなぐ。
+fn join_rows(lines: &[Line]) -> Vec<(f32, String)> {
+    let mut v: Vec<&Line> = lines.iter().collect();
+    v.sort_by(|a, b| a.y.total_cmp(&b.y));
+    let mut rows: Vec<(f32, Vec<&Line>)> = vec![];
+    for l in v {
+        match rows.last_mut() {
+            Some(r) if l.y - r.0 < 14. => r.1.push(l),
+            _ => rows.push((l.y, vec![l])),
+        }
+    }
+    rows.into_iter()
+        .map(|(_, mut r)| {
+            r.sort_by(|a, b| a.x.total_cmp(&b.x));
+            (r[0].x, r.iter().map(|l| l.text.as_str()).collect())
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Side {
+    Left,
+    Right,
+}
+
+/// キルログの行で、自分が倒した側 (左) か倒された側 (右) か。
+fn own_side(row: &str, own: &str) -> Option<Side> {
+    if row.contains([':', '：']) {
+        return None; // チャット
+    }
+    let f = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<Vec<_>>();
+    let (r, o) = (f(row), f(own));
+    if o.len() < 4 || r.len() < o.len() + 2 {
+        return None;
+    }
+    let own: String = o.iter().collect();
+    // m が rn に化けるなど、長さは 1 文字ずれることがある
+    let (sim, i, n) = (o.len() - 1..=o.len() + 1)
+        .flat_map(|n| (0..=r.len().saturating_sub(n)).map(move |i| (i, n)))
+        .filter(|(i, n)| i + n <= r.len())
+        .map(|(i, n)| (similarity(&r[i..i + n].iter().collect::<String>(), &own), i, n))
+        .max_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)))?;
+    if sim < 0.75 {
+        return None;
+    }
+    // 左には階級のアイコン、右には「+18 RP」が付くことがある
+    let tail = r.len() - i - n;
+    if i <= 3 && tail >= 2 {
+        Some(Side::Left)
+    } else if i >= 3 && tail <= 6 {
+        Some(Side::Right)
+    } else {
+        None
     }
 }
 
@@ -615,7 +995,116 @@ mod tests {
             assert_eq!(place(l, TOP, 1920., 1080.), (1460, 32, 370, 98));
         }
         assert_eq!(place(Layout::Anchored, TOP, 1920., 1200.).1, 32);
-        assert_eq!(place(Layout::Anchored, SELF, 1920., 1200.).1, 915 + 120);
+        assert_eq!(place(Layout::Anchored, SELF, 1920., 1200.).1, 905 + 120);
         assert_eq!(place(Layout::Anchored, TOP, 2560., 1080.).0, 1460 + 640);
+    }
+    #[test]
+    fn notice_region_holds_the_real_line_at_16_10() {
+        // 1920x1200 の実画面で「アシスト、〜を撃破」は y = 829..851
+        let (_, y, _, h) = place(Layout::Anchored, NOTE, 1920., 1200.);
+        assert!(y + 40 < 829 && 851 + 40 < y + h, "{y} {h}");
+        // 下半分を見る
+        assert!(y <= 1200 * 56 / 100 && y + h == 1200);
+    }
+    #[test]
+    fn notices() {
+        for (t, name) in [
+            ("ノックダウン:RAVEN+150", "RAVEN"), // シーズン 31
+            ("ノックダウン：RAVEN", "RAVEN"),
+            ("ノックダウン:", ""),
+            ("ノックダウン:+150", ""),
+            ("ノックダウンRAVEN", "RAVEN"),
+            ("RAVENをノックダウン", "RAVEN"), // 2023 年
+            ("をノックダウン", ""),
+            ("RAVENをノックタウン", "RAVEN"),
+        ] {
+            assert_eq!(notice(t), Some((Notice::Knock, name)), "{t}");
+        }
+        assert_eq!(notice("RAVENを撃破"), Some((Notice::Kill, "RAVEN")));
+        assert_eq!(notice("を撃破"), Some((Notice::Kill, "")));
+        assert_eq!(notice("RAVENぞ撃破"), Some((Notice::Kill, "RAVEN")));
+        for t in ["アシスト、RAVENを撃破", "RAVENの撃破をアシスト", "アシス卜、RAVENを撃破"] {
+            assert_eq!(notice(t).unwrap().0, Notice::Assist, "{t}");
+        }
+        for t in [
+            "レイス:敵をノックダウンした",
+            "レイス:ノックダウン、1人",
+            "コースティック:被験者を撃破",
+            "コースティック:1人仕留めた。",
+            "上級のノックダウンシールドを装備中",
+            "ノックダウン時、一定方向からのダメージを防ぐ",
+            "ノックダウンシールド",
+            "撃破",
+            "与ダメージ146",
+        ] {
+            assert_eq!(notice(t), None, "{t}");
+        }
+    }
+    #[test]
+    fn subtitles_are_skipped_by_their_left_edge() {
+        let f = |v: &[(&str, f32, f32)]| v.iter().map(|(t, x, y)| Line { text: t.to_string(), x: *x, y: *y }).collect::<Vec<_>>();
+        let v = f(&[("敵を", 33., 300.), ("撃破したぞ", 260., 302.), ("RAVEN", 400., 240.), ("ノックダウン:", 260., 241.)]);
+        assert_eq!(centered(&v), [(260., "ノックダウン:RAVEN".to_string())]);
+    }
+    #[test]
+    fn kill_feed_sides() {
+        let own = "summon_92";
+        assert_eq!(own_side("summon92R99raven7788", own), Some(Side::Left));
+        assert_eq!(own_side("Osurnmon_92raven7788", own), Some(Side::Left));
+        assert_eq!(own_side("raven7788-summon_92+18RP", own), Some(Side::Right));
+        assert_eq!(own_side("raven7788kestrel41", own), None);
+        assert_eq!(own_side("summon_92:gg well played", own), None);
+        assert_eq!(own_side("summon_92", own), None);
+        assert_eq!(bare_name("[ABCD]summon_92"), own);
+    }
+    /// (時刻, 通知, 数字) を 0.5 秒ごとに流し、キルになった時刻を返す。
+    fn tally(since: f64, v: &[(f64, bool, Option<u32>)]) -> (Vec<f64>, u32) {
+        let (mut a, mut out) = (Tally::new(since, false), vec![]);
+        for &(t, note, k) in v {
+            if note {
+                a.note(t);
+            }
+            if let Some(k) = k {
+                a.counter(t, k, &mut out);
+            }
+            a.settle(t, t, &mut out);
+        }
+        (out, a.fired)
+    }
+    #[test]
+    fn one_kill_is_counted_once() {
+        let k = Some;
+        // 通知と同時に数字が増えた
+        assert_eq!(tally(0., &[(99., false, k(0)), (100., true, k(1)), (100.5, false, k(1)), (104., false, k(1))]), (vec![100.], 1));
+        // 数字が先、通知が後
+        assert_eq!(tally(0., &[(100., false, k(1)), (100.5, false, k(1)), (101., true, k(1)), (105., false, k(1))]), (vec![100.5], 1));
+        // 通知を見落とした
+        assert_eq!(tally(0., &[(100., false, k(2)), (100.5, false, k(2)), (101., false, k(2))]), (vec![100.5], 2));
+        // 1 回だけの誤読
+        assert_eq!(tally(0., &[(100., false, k(0)), (100.5, false, k(8)), (101., false, k(0))]), (vec![], 0));
+        // 試合の途中から見始めた
+        assert_eq!(tally(50., &[(51., false, k(4)), (51.5, false, k(4)), (60., false, k(5)), (60.5, false, k(5))]), (vec![60.5], 5));
+    }
+    #[test]
+    fn a_kill_notice_needs_the_counter_when_it_is_readable() {
+        let k = Some;
+        // 味方のキル: 「撃破」と読めたが、自分のキル数は変わらない
+        assert_eq!(tally(0., &[(100., true, k(0)), (101., false, k(0)), (102., false, k(0)), (103., false, k(0))]), (vec![], 0));
+        // 数字がまったく読めない画面では通知を信じる。時刻は通知が出たとき
+        assert_eq!(tally(0., &[(100., true, None), (102., false, None), (103., false, None)]), (vec![100.], 1));
+        // 欄が出ていない = 0 のまま。前の試合で読めていれば、そう判断できる
+        let mut a = Tally::new(0., true);
+        let mut out = vec![];
+        a.note(100.);
+        a.settle(103., 103., &mut out);
+        assert!(out.is_empty() && a.wait.is_empty());
+        // 右上がすべて隠れている (マップなど) 間は待ち、長引けば通知を信じる
+        a.note(200.);
+        a.settle(203., 199., &mut out);
+        assert!(out.is_empty());
+        a.settle(206., 199., &mut out);
+        assert_eq!(out, [200.]);
+        // 数字が遅れて増えた
+        assert_eq!(tally(0., &[(100., true, k(0)), (101., false, None), (102.5, false, k(1)), (104., false, k(1))]), (vec![100.], 1));
     }
 }

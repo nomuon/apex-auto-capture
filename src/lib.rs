@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod config;
+pub mod counter;
 pub mod detect;
 pub mod engine;
 pub mod ipc;
