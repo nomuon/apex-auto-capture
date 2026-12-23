@@ -421,45 +421,42 @@ impl Detector {
         // --- 残り部隊数: 試合中かどうかの基準
         let missing = self.phase != Phase::Out && t - self.top_seen > 1.6;
         let mut top = false;
-        {
-            let (at, k) = (place(l, SQUADS, w as f32, h as f32), SQUADS.k);
-            let (g, gw, gh) = zoom(s, at, k)?;
-            let mut found = counter::squads(&g, gw, gh);
-            if found.is_some() {
-                // 同じ字形の数字も読めるはず
-                (self.tally.works, self.knocks.works) = (true, true);
-            } else if self.tick % 4 == 0 && (self.phase == Phase::Out || missing) {
-                found = squads(&self.read(s, l, "top", TOP, false)?);
+        let (g, gw, gh) = zoom(s, place(l, SQUADS, w as f32, h as f32), SQUADS.k)?;
+        let mut found = counter::squads(&g, gw, gh);
+        if found.is_some() {
+            // 同じ字形の数字も読めるはず
+            (self.tally.works, self.knocks.works) = (true, true);
+        } else if self.tick % 4 == 0 && (self.phase == Phase::Out || missing) {
+            found = squads(&self.read(s, l, "top", TOP, false)?);
+        }
+        if let Some(t) = &mut self.trace {
+            t("squad", &found.map_or(String::new(), |n| format!("{n:?}")));
+        }
+        if let Some(n) = found {
+            top = true;
+            self.layout = Some(l);
+            self.top_seen = t;
+            if self.top_hits == 0 {
+                self.first_top = t;
             }
-            if let Some(t) = &mut self.trace {
-                t("squad", &found.map_or(String::new(), |n| format!("{n:?}")));
+            self.top_hits += 1;
+            if let Some(n) = n {
+                if self.count_squads(n) && self.phase != Phase::Out {
+                    // 部隊数が増えた = 結果画面を見ずに次の試合へ入った
+                    self.finish(t, ev);
+                }
             }
-            if let Some(n) = found {
-                top = true;
-                self.layout = Some(l);
-                self.top_seen = t;
-                if self.top_hits == 0 {
-                    self.first_top = t;
-                }
-                self.top_hits += 1;
-                if let Some(n) = n {
-                    if self.count_squads(n) && self.phase != Phase::Out {
-                        // 部隊数が増えた = 結果画面を見ずに次の試合へ入った
-                        self.finish(t, ev);
-                    }
-                }
-                if self.phase == Phase::Out && self.top_hits >= 2 {
-                    self.start(t);
-                    ev.push((self.first_top, Event::MatchStart));
-                    self.squads = n;
-                    self.squad_try = (0, 0);
-                }
-            } else {
-                if t - self.top_seen > 2.5 {
-                    self.top_hits = 0;
-                }
-                self.try_layout += 1;
+            if self.phase == Phase::Out && self.top_hits >= 2 {
+                self.start(t);
+                ev.push((self.first_top, Event::MatchStart));
+                self.squads = n;
+                self.squad_try = (0, 0);
             }
+        } else {
+            if t - self.top_seen > 2.5 {
+                self.top_hits = 0;
+            }
+            self.try_layout += 1;
         }
 
         // --- 中央下の通知
@@ -678,8 +675,9 @@ impl Detector {
         let seen = self.squad_try.1;
         match self.squads {
             None => self.squads = Some(n),
-            Some(p) if n <= p && (p - n <= 2 || seen >= 2) => self.squads = Some(n),
+            Some(p) if n < p && seen >= 2 => self.squads = Some(n),
             Some(p) if n > p + 3 && seen >= 6 => return true,
+            Some(p) if n > p && seen >= 6 => self.squads = Some(n), // 少なく読み違えていた
             _ => {}
         }
         false
@@ -732,7 +730,7 @@ impl Detector {
                 }
             }
             let r = self.result.as_ref().unwrap();
-            if (sure.is_some() && (r.kills.len() >= 3 || self.tally.seen > 0. || t - since > 5.)) || t - since > 9. {
+            if (sure.is_some() && (r.kills.len() >= 3 || self.tally.seen > 0. || self.knocks.seen > 0. || t - since > 5.)) || t - since > 9. {
                 self.finish(t, ev);
             }
             return Ok(());
